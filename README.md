@@ -53,56 +53,23 @@ End*, which splits his mind into parallel threads. That is the whole connection.
 
 <table>
 <tr>
-<td width="50%"><img src="docs/img/finished.png" alt="Folded finished subagents, with a failed one marked in red"></td>
 <td width="50%"><img src="docs/img/subagent.png" alt="The live transcript of one subagent"></td>
-</tr>
-<tr>
-<td align="center"><b>Subagents at a glance.</b> Working ones show what they do right now;
-finished ones fold away; failures are marked ✗.</td>
-<td align="center"><b>Read any subagent.</b> Select it to follow its transcript live.</td>
-</tr>
-<tr>
-<td width="50%"><img src="docs/img/fork.png" alt="A forked session nested under its parent, with its own subagent"></td>
-<td width="50%"><img src="docs/img/usage.png" alt="The usage popup with plan limits and token totals"></td>
-</tr>
-<tr>
-<td align="center"><b>Forks.</b> A parallel agent with the same context, nested under its main
-session together with its own subagents.</td>
-<td align="center"><b>Usage.</b> <code>Ctrl+U</code> shows plan limits and token totals.</td>
-</tr>
-<tr>
-<td colspan="2"><img src="docs/img/diff.png" alt="The files panel with change counts and the diff of the selected file next to the transcript tabs"></td>
-</tr>
-<tr>
-<td colspan="2" align="center"><b>Files and diffs.</b> The selected session's project tree with git status and
-line counts; click a file to open its diff (unified or side by side) in a tab.</td>
-</tr>
-<tr>
-<td width="50%"><img src="docs/img/tasks-shell.png" alt="A background command selected: its live output tail"></td>
 <td width="50%"><img src="docs/img/tasks-monitor.png" alt="A monitor selected: the events it caught"></td>
 </tr>
 <tr>
-<td align="center"><b>Background commands</b> (<code>$</code>) a session started: select one to follow
-its output.</td>
-<td align="center"><b>Monitors</b> (<code>◉</code>) with the events they caught. Finished ones fold away;
-failures are marked ✗.</td>
+<td align="center"><b>Read any subagent.</b> Select it to follow its transcript live.</td>
+<td align="center"><b>Background commands and monitors</b> (<code>$</code>, <code>◉</code>) sit in the list
+like subagents; select one for its output or the events it caught.</td>
 </tr>
 <tr>
 <td width="50%"><img src="docs/img/sudo.png" alt="The sudo password popup showing the command and the session that asks"></td>
-<td width="50%"><img src="docs/img/run.png" alt="The approval popup for a command Claude wants to run in a kg shell"></td>
+<td width="50%"><img src="docs/img/diff.png" alt="The files panel with change counts and the diff of the selected file"></td>
 </tr>
 <tr>
 <td align="center"><b>sudo for Claude.</b> <code>sudo -A</code> asks for the password here, masked; it
-goes straight to sudo and never reaches Claude.</td>
-<td align="center"><b>Interactive commands.</b> <code>kg run</code> asks first, then runs the command in
-a kg shell where you answer its prompts; Claude gets the output.</td>
-</tr>
-<tr>
-<td colspan="2"><img src="docs/img/shell.png" alt="A shared shell pane, marked shared in the list"></td>
-</tr>
-<tr>
-<td colspan="2" align="center"><b>Shells.</b> <code>s</code> opens a terminal in kg; <code>S</code> shares it, so Claude
-can read its output with <code>kg shell tail</code>.</td>
+never reaches Claude.</td>
+<td align="center"><b>Files and diffs.</b> Project tree with git status and line counts; click a file
+for its diff.</td>
 </tr>
 </table>
 

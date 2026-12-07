@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.4.0] - 2026-12-07
 ### Added
 
-- Screenshots for background tasks, the sudo popup, `kg run` approval and shell panes.
+- Screenshots for background tasks and the sudo popup; the README shows fewer, larger ones.
 - Background commands (Bash `run_in_background`) and Monitors are listed under their session like
   subagents, with `$` / `◉` icons, state and age. The detail view shows the output tail or the
   monitor's events. Also in `kg ls` and `kg ls --json` (`tasks`).
