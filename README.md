@@ -28,6 +28,9 @@ End*, which splits his mind into parallel threads. That is the whole connection.
 
 - **Every session and subagent as a tree**, with live state: working, needs input, idle, done,
   inactive. Finished and idle things fold away, so the board shows what is happening *now*.
+- **Background commands and monitors** a session started (Bash `run_in_background`, Monitor) are
+  listed under it like subagents: `$` for a command, `◉` for a monitor. Select one to see the live
+  output tail or the events it caught; finished ones fold away with the subagents.
 - **Full live transcripts** of any session or subagent: text, thinking, tool calls and results.
   Read-only; `kg` never writes to Claude's files.
 - **Files panel and diff tab**: the project tree of the selected session with git status and

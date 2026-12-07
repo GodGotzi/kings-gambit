@@ -3,7 +3,7 @@
 
 use crate::changes::{self, FileDiff};
 use crate::diffview::DiffView;
-use crate::discovery::{Scanner, Session, State, ago, short_path};
+use crate::discovery::{Scanner, Session, State, Task, TaskState, ago, short_path};
 use crate::forks::{self, Fork};
 use crate::hooks::{self, EventLog, HookState};
 use crate::ipc::{self, Reply, Request};
@@ -45,7 +45,9 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 enum Key {
     Session(String),
     Sub(String, String),
-    /// Collapsible row holding a session's finished subagents.
+    /// A background shell command or monitor of a session (session id, task id).
+    Task(String, String),
+    /// Collapsible row holding a session's finished subagents and tasks.
     Finished(String),
     /// Collapsible row holding sessions that have gone quiet.
     Older,
@@ -922,6 +924,7 @@ impl App {
                     mtime: SystemTime::now(),
                     state: State::YourTurn,
                     subs: Vec::new(),
+                    tasks: Vec::new(),
                 }),
             }
         }
@@ -983,7 +986,9 @@ impl App {
         if self.sel.as_ref().is_none_or(|k| !self.rows.contains(k)) {
             // A hidden subagent's place is taken by its session.
             let parent = match &self.sel {
-                Some(Key::Sub(s, _)) | Some(Key::Finished(s)) => Some(Key::Session(s.clone())),
+                Some(Key::Sub(s, _)) | Some(Key::Task(s, _)) | Some(Key::Finished(s)) => {
+                    Some(Key::Session(s.clone()))
+                }
                 _ => None,
             };
             self.sel = parent
@@ -1003,6 +1008,8 @@ impl App {
     ) {
         rows.push(Key::Session(s.id.clone()));
         let (active, finished): (Vec<_>, Vec<_>) = s.subs.iter().partition(|x| sub_visible(x));
+        let (live_tasks, done_tasks): (Vec<_>, Vec<_>) =
+            s.tasks.iter().partition(|t| task_visible(t));
         let forks: Vec<&Session> = self
             .forks
             .iter()
@@ -1011,7 +1018,13 @@ impl App {
             .collect();
         let mut siblings: Vec<Key> = forks.iter().map(|f| Key::Session(f.id.clone())).collect();
         siblings.extend(active.iter().map(|x| Key::Sub(s.id.clone(), x.id.clone())));
-        if !finished.is_empty() {
+        siblings.extend(
+            live_tasks
+                .iter()
+                .map(|t| Key::Task(s.id.clone(), t.info.id.clone())),
+        );
+        let has_fold = !finished.is_empty() || !done_tasks.is_empty();
+        if has_fold {
             siblings.push(Key::Finished(s.id.clone()));
         }
         if let Some(k) = siblings.last() {
@@ -1023,13 +1036,23 @@ impl App {
             }
         }
         rows.extend(active.iter().map(|x| Key::Sub(s.id.clone(), x.id.clone())));
-        if !finished.is_empty() {
+        rows.extend(
+            live_tasks
+                .iter()
+                .map(|t| Key::Task(s.id.clone(), t.info.id.clone())),
+        );
+        if has_fold {
             rows.push(Key::Finished(s.id.clone()));
             if self.open_finished.contains(&s.id) {
                 rows.extend(
                     finished
                         .iter()
                         .map(|x| Key::Sub(s.id.clone(), x.id.clone())),
+                );
+                rows.extend(
+                    done_tasks
+                        .iter()
+                        .map(|t| Key::Task(s.id.clone(), t.info.id.clone())),
                 );
             }
         }
@@ -1065,6 +1088,17 @@ impl App {
                 .filter(|x| hit(&x.description) || hit(&x.agent_type) || x.id.starts_with(&q))
                 .map(|x| Key::Sub(s.id.clone(), x.id.clone()))
                 .collect();
+            let mut subs = subs;
+            subs.extend(
+                s.tasks
+                    .iter()
+                    .filter(|t| {
+                        hit(&t.info.description)
+                            || hit(&t.info.command)
+                            || t.info.id.starts_with(&q)
+                    })
+                    .map(|t| Key::Task(s.id.clone(), t.info.id.clone())),
+            );
             if self_hit || !subs.is_empty() {
                 rows.push(Key::Session(s.id.clone()));
                 if let Some(k) = subs.last() {
@@ -1130,9 +1164,10 @@ impl App {
 
     fn sel_session_id(&self) -> Option<String> {
         match &self.sel {
-            Some(Key::Session(s)) | Some(Key::Sub(s, _)) | Some(Key::Finished(s)) => {
-                Some(s.clone())
-            }
+            Some(Key::Session(s))
+            | Some(Key::Sub(s, _))
+            | Some(Key::Task(s, _))
+            | Some(Key::Finished(s)) => Some(s.clone()),
             _ => None,
         }
     }
@@ -3092,18 +3127,54 @@ impl App {
                     2,
                 ))]
             }
+            Key::Task(sid, tid) => {
+                let Some(t) = self
+                    .session(sid)
+                    .and_then(|s| s.tasks.iter().find(|x| &x.info.id == tid))
+                else {
+                    return vec![];
+                };
+                let branch = if self.last_child.contains(key) {
+                    "└─"
+                } else {
+                    "├─"
+                };
+                let (icon, color) = task_look(t);
+                let meta = task_meta(t);
+                vec![Line::from(fit(
+                    vec![
+                        Span::styled(
+                            format!("{}{branch} ", self.lead(sid)),
+                            Style::default().fg(DIM),
+                        ),
+                        Span::styled(format!("{icon} "), Style::default().fg(color).bold()),
+                        Span::styled(t.info.description.clone(), Style::default()),
+                        Span::styled(format!("  {meta}"), Style::default().fg(color)),
+                    ],
+                    width,
+                    2,
+                ))]
+            }
             Key::Finished(sid) => {
                 let Some(s) = self.session(sid) else {
                     return vec![];
                 };
-                let n = s.subs.iter().filter(|x| !sub_visible(x)).count();
+                let subs = s.subs.iter().filter(|x| !sub_visible(x)).count();
+                let tasks = s.tasks.iter().filter(|t| !task_visible(t)).count();
+                let n = subs + tasks;
                 let open = self.open_finished.contains(sid);
                 let branch = if self.last_child.contains(key) && !open {
                     "└─"
                 } else {
                     "├─"
                 };
-                let word = if n == 1 { "subagent" } else { "subagents" };
+                let word = match (subs, tasks) {
+                    (_, 0) if n == 1 => "subagent",
+                    (_, 0) => "subagents",
+                    (0, _) if n == 1 => "task",
+                    (0, _) => "tasks",
+                    _ => "subagents and tasks",
+                };
                 vec![Line::from(vec![
                     Span::styled(
                         format!("{}{branch} ", self.lead(sid)),
@@ -3190,6 +3261,82 @@ impl App {
                 .unwrap_or_default()
                 > IDLE_HIDE;
         (matches!(s.state, State::Quiet | State::Done) || idle_long) && self.pane(&s.id).is_none()
+    }
+
+    /// Detail view of a background task: its command, state and the live output tail
+    /// (background commands) or the monitor's events.
+    fn draw_task(&mut self, f: &mut Frame, inner: Rect, sid: &str, tid: &str) {
+        let Some(t) = self
+            .session(sid)
+            .and_then(|s| s.tasks.iter().find(|x| x.info.id == tid))
+            .cloned()
+        else {
+            return;
+        };
+        let (icon, color) = task_look(&t);
+        let mut lines: Vec<Line> = vec![Line::from(vec![
+            Span::styled(format!("{icon} "), Style::default().fg(color).bold()),
+            Span::styled(t.info.description.clone(), Style::default().bold()),
+        ])];
+        let mut status = format!(
+            "{} · last activity {} ago",
+            t.state.label(),
+            ago(t.activity)
+        );
+        if !t.summary.is_empty() {
+            status = format!("{} · {}", t.summary, status);
+        }
+        lines.push(Line::from(format!("  {status}")).fg(color));
+        for (i, l) in t.info.command.lines().take(6).enumerate() {
+            let prefix = if i == 0 { "  $ " } else { "    " };
+            lines.push(Line::from(format!("{prefix}{l}")).fg(DIM));
+        }
+        lines.push(Line::from(""));
+        let mut body: Vec<Line> = Vec::new();
+        match t.info.kind {
+            crate::transcript::BgKind::Shell => match &t.info.output {
+                Some(p) => {
+                    for l in tail_text(p, 64 * 1024).lines() {
+                        body.push(Line::from(l.to_string()));
+                    }
+                    if body.is_empty() {
+                        body.push(Line::from("  (no output yet)").fg(DIM));
+                    }
+                }
+                None => body.push(Line::from("  (output file unknown)").fg(DIM)),
+            },
+            crate::transcript::BgKind::Monitor => {
+                if t.info.events.is_empty() {
+                    body.push(Line::from("  (no events yet)").fg(DIM));
+                }
+                let omitted = t.info.events_total as usize
+                    - t.info.events.len().min(t.info.events_total as usize);
+                if omitted > 0 {
+                    body.push(Line::from(format!("  … {omitted} earlier events")).fg(DIM));
+                }
+                for (at, text) in &t.info.events {
+                    let when = at.map(ago).unwrap_or_default();
+                    let mut first = true;
+                    for l in text.lines().take(8) {
+                        let head = if first {
+                            format!("{when:>5} ago  ")
+                        } else {
+                            " ".repeat(11)
+                        };
+                        first = false;
+                        body.push(Line::from(vec![
+                            Span::styled(head, Style::default().fg(DIM)),
+                            Span::raw(l.to_string()),
+                        ]));
+                    }
+                }
+            }
+        }
+        // Show the newest part when it does not all fit.
+        let room = (inner.height as usize).saturating_sub(lines.len());
+        let skip = body.len().saturating_sub(room);
+        lines.extend(body.into_iter().skip(skip));
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
     fn draw_main(&mut self, f: &mut Frame, area: Rect) {
@@ -3305,6 +3452,11 @@ impl App {
                     );
                 }
             }
+            return;
+        }
+
+        if let Some(Key::Task(sid, tid)) = self.sel.clone() {
+            self.draw_task(f, inner, &sid, &tid);
             return;
         }
 
@@ -3463,6 +3615,22 @@ impl App {
                     ),
                 )
             }
+            Some(Key::Task(sid, tid)) => {
+                let Some(t) = self
+                    .session(sid)
+                    .and_then(|s| s.tasks.iter().find(|x| &x.info.id == tid))
+                else {
+                    return Default::default();
+                };
+                let kind = match t.info.kind {
+                    crate::transcript::BgKind::Shell => "background command",
+                    crate::transcript::BgKind::Monitor => "monitor",
+                };
+                (
+                    format!("{} · {kind} · {}", t.info.description, t.state.label()),
+                    format!(" {} ", t.info.id),
+                )
+            }
             Some(Key::Older) => ("Inactive sessions".into(), String::new()),
             Some(Key::Shell(n)) => {
                 let Some(s) = self.shell(n) else {
@@ -3578,6 +3746,9 @@ impl App {
             _ if matches!(self.sel, Some(Key::Shell(_))) => {
                 Line::from(" Enter type · S share with Claude · x close · ? help").fg(DIM)
             }
+            _ if matches!(self.sel, Some(Key::Task(..))) => {
+                Line::from(" background task of a session · ↑↓ select · ? help").fg(DIM)
+            }
             _ => Line::from(
                 " ↑↓ select · Enter open · n new · s shell · x close · Tab terminal/log · ? help",
             )
@@ -3600,6 +3771,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("  wheel", "scroll whatever is under the pointer"),
         ("  … +N lines", "click to show full tool output"),
         ("  ▸ rows", "click to show folded subagents / sessions"),
+        (
+            "  $ / ◉ rows",
+            "background commands / monitors of a session",
+        ),
         ("", ""),
         ("Keys", ""),
         ("  ↑ ↓", "select"),
@@ -3691,6 +3866,29 @@ fn draw_help(f: &mut Frame, area: Rect) {
 /// Pad a line to the full width so the selection background spans the row.
 /// Shorten the span at `flex` (with "…") so the whole row fits in `width`,
 /// keeping the spans after it (state, age) visible.
+/// The last `max` bytes of a text file with escape sequences removed (empty when unreadable).
+fn tail_text(path: &std::path::Path, max: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(max);
+    let mut buf = Vec::new();
+    if f.seek(SeekFrom::Start(start)).is_err() || f.take(len - start).read_to_end(&mut buf).is_err()
+    {
+        return String::new();
+    }
+    let mut text = crate::shelllog::strip(&buf);
+    if start > 0 {
+        // The first line is probably cut in the middle.
+        if let Some(i) = text.find('\n') {
+            text.drain(..=i);
+        }
+    }
+    text
+}
+
 fn short_dur(d: Duration) -> String {
     let s = d.as_secs();
     match s {
@@ -3757,6 +3955,49 @@ fn pad(mut l: Line<'static>, width: usize, selected: bool) -> Line<'static> {
 
 /// Running subagents, and ones that finished in the last two minutes, stay in
 /// view; older finished ones fold into "▸ N finished subagents".
+/// A background task stays in the list while it runs and for two minutes after; then it
+/// folds into the session's "finished" row, like a subagent.
+fn task_visible(t: &Task) -> bool {
+    !t.state.is_finished()
+        || SystemTime::now()
+            .duration_since(t.activity)
+            .unwrap_or_default()
+            < Duration::from_secs(120)
+}
+
+const TASK_FG: Color = Color::Rgb(110, 200, 220);
+
+/// Icon and colour of a task row: `$` for a background command, `◉` for a monitor.
+fn task_look(t: &Task) -> (&'static str, Color) {
+    let icon = match (t.info.kind, t.state.is_failure()) {
+        (_, true) => "✗",
+        (crate::transcript::BgKind::Shell, _) => "$",
+        (crate::transcript::BgKind::Monitor, _) => "◉",
+    };
+    let color = match t.state {
+        TaskState::Running => TASK_FG,
+        TaskState::Failed | TaskState::Killed => Color::Red,
+        _ => DIM,
+    };
+    (icon, color)
+}
+
+/// The short status text after a task's description.
+fn task_meta(t: &Task) -> String {
+    let age = ago(t.activity);
+    let events = t.info.events_total;
+    match (t.info.kind, t.state) {
+        (crate::transcript::BgKind::Monitor, TaskState::Running) => {
+            format!("watching · {events} events · {age}")
+        }
+        (crate::transcript::BgKind::Monitor, s) => {
+            format!("{} · {events} events · {age}", s.label())
+        }
+        (_, TaskState::Running) => format!("running · {age}"),
+        (_, s) => format!("{} · {age}", s.label()),
+    }
+}
+
 fn sub_visible(x: &crate::discovery::Sub) -> bool {
     matches!(x.state, State::Working | State::Waiting)
         || SystemTime::now()

@@ -1,7 +1,7 @@
 //! Non-interactive subcommands: `kg ls`, `kg tail`, `kg wait`, `kg result`.
 
-use crate::discovery::{Outcome, Scanner, Session, State, Sub, ago, short_path};
-use crate::transcript::{Item, Transcript, truncate};
+use crate::discovery::{Outcome, Scanner, Session, State, Sub, Task, ago, short_path};
+use crate::transcript::{BgKind, Item, Transcript, truncate};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Write};
@@ -448,7 +448,7 @@ fn ls_inner(window: Duration, opts: &LsOpts) -> Result<()> {
             st.dim(&ago(s.mtime)),
         )?;
         for (i, sub) in s.subs.iter().enumerate() {
-            let branch = if i + 1 == s.subs.len() {
+            let branch = if i + 1 == s.subs.len() && s.tasks.is_empty() {
                 "└─"
             } else {
                 "├─"
@@ -466,8 +466,50 @@ fn ls_inner(window: Duration, opts: &LsOpts) -> Result<()> {
                 st.dim(&ago(sub.mtime)),
             )?;
         }
+        for (i, t) in s.tasks.iter().enumerate() {
+            let branch = if i + 1 == s.tasks.len() {
+                "└─"
+            } else {
+                "├─"
+            };
+            let icon = match t.info.kind {
+                BgKind::Shell => "$",
+                BgKind::Monitor => "◉",
+            };
+            let events = if t.info.kind == BgKind::Monitor && t.info.events_total > 0 {
+                format!(" · {} events", t.info.events_total)
+            } else {
+                String::new()
+            };
+            writeln!(
+                out,
+                "  {} {} {}  {}{}  {}  {}",
+                st.dim(branch),
+                st.bold(icon),
+                short_id(&t.info.id, 10),
+                truncate(&t.info.description, 70),
+                st.dim(&events),
+                t.state.label(),
+                st.dim(&ago(t.activity)),
+            )?;
+        }
     }
     Ok(())
+}
+
+fn task_json(t: &Task) -> Value {
+    json!({
+        "id": t.info.id,
+        "kind": match t.info.kind { BgKind::Shell => "shell", BgKind::Monitor => "monitor" },
+        "description": t.info.description,
+        "command": t.info.command,
+        "state": t.state.label(),
+        "summary": t.summary,
+        "output_file": t.info.output.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "events": t.info.events_total,
+        "last_event": t.info.events.last().map(|e| e.1.clone()),
+        "last_activity_secs_ago": secs_ago(t.activity),
+    })
 }
 
 fn desc_suffix(sub: &Sub) -> String {
@@ -487,6 +529,7 @@ fn session_json(s: &Session) -> Value {
         "last_active_secs_ago": secs_ago(s.mtime),
         "transcript": s.path.to_string_lossy(),
         "subagents": s.subs.iter().map(sub_json).collect::<Vec<_>>(),
+        "tasks": s.tasks.iter().map(task_json).collect::<Vec<_>>(),
     })
 }
 
@@ -947,6 +990,7 @@ mod tests {
             mtime: SystemTime::now(),
             state,
             subs,
+            tasks: Vec::new(),
         }
     }
 

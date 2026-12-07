@@ -696,10 +696,21 @@ mod unix_tests {
             install(&s, &w, &fake).unwrap(),
             AskpassInstall::AlreadyInstalled
         );
-        let out = std::process::Command::new(&w)
-            .arg("[sudo] password for x: ")
-            .output()
-            .unwrap();
+        // A freshly written script can be "text file busy" while parallel tests fork.
+        let mut tries = 0;
+        let out = loop {
+            match std::process::Command::new(&w)
+                .arg("[sudo] password for x: ")
+                .output()
+            {
+                Ok(o) => break o,
+                Err(_) if tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
             "askpass [sudo] password for x: \n"

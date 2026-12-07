@@ -119,7 +119,6 @@ impl AnsiStripper {
 }
 
 /// Strip a whole buffer at once.
-#[cfg(test)]
 pub fn strip(input: &[u8]) -> String {
     let mut out = Vec::new();
     AnsiStripper::default().feed(input, &mut out);

@@ -373,6 +373,8 @@ pub struct TaskNote {
     pub status: String,
     /// When the notification was written (the entry's `timestamp`).
     pub at: Option<SystemTime>,
+    /// Claude Code's one-line summary, e.g. `Background command "x" failed with exit code 1`.
+    pub summary: String,
 }
 
 /// The task notifications in one transcript, read incrementally like [`Transcript`].
@@ -431,15 +433,9 @@ impl TaskNotes {
 /// deliver them count (queued, attached or sent as the user prompt); copies
 /// inside request dumps, tool results or the model's own text are ignored.
 pub fn task_notes(v: &Value) -> Vec<(String, TaskNote)> {
-    let text = match v["type"].as_str() {
-        Some("queue-operation") if v["operation"] == "enqueue" => v["content"].as_str(),
-        Some("attachment") if v["attachment"]["type"] == "queued_command" => {
-            v["attachment"]["prompt"].as_str()
-        }
-        Some("user") => v["message"]["content"].as_str(),
-        _ => None,
+    let Some(text) = note_text(v) else {
+        return Vec::new();
     };
-    let Some(text) = text else { return Vec::new() };
     let at = v["timestamp"].as_str().and_then(parse_timestamp);
     text.split(NOTE_TAG)
         .skip(1)
@@ -452,10 +448,215 @@ pub fn task_notes(v: &Value) -> Vec<(String, TaskNote)> {
                 TaskNote {
                     status: status.to_string(),
                     at,
+                    summary: truncate(xml_tag(n, "summary").unwrap_or(""), 200),
                 },
             ))
         })
         .collect()
+}
+
+/// The text of an entry that delivers task notifications, if it is one.
+fn note_text(v: &Value) -> Option<&str> {
+    match v["type"].as_str() {
+        Some("queue-operation") if v["operation"] == "enqueue" => v["content"].as_str(),
+        Some("attachment") if v["attachment"]["type"] == "queued_command" => {
+            v["attachment"]["prompt"].as_str()
+        }
+        Some("user") => v["message"]["content"].as_str(),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Background tasks of a session: `Bash` with `run_in_background`, and `Monitor`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BgKind {
+    /// A background shell command (`Bash` with `run_in_background`).
+    Shell,
+    /// A `Monitor`: a watcher whose output lines arrive as notifications.
+    Monitor,
+}
+
+/// A background task a session started, as far as its transcript tells.
+#[derive(Clone, Debug)]
+pub struct BgTask {
+    pub id: String,
+    pub kind: BgKind,
+    /// Claude's description of it, or the command when there is none.
+    pub description: String,
+    pub command: String,
+    /// Where a background command writes its output (shells only).
+    pub output: Option<PathBuf>,
+    pub started: Option<SystemTime>,
+    /// A monitor stops watching after this long, unless it is persistent.
+    pub timeout: Option<Duration>,
+    /// The latest monitor events (oldest first, capped); see `events_total` for the count.
+    pub events: Vec<(Option<SystemTime>, String)>,
+    pub events_total: u32,
+}
+
+const MAX_EVENTS: usize = 200;
+
+struct PendingTask {
+    kind: BgKind,
+    description: String,
+    command: String,
+    at: Option<SystemTime>,
+    timeout: Option<Duration>,
+}
+
+/// The background tasks in one session transcript, read incrementally like [`TaskNotes`].
+#[derive(Default)]
+pub struct BgTasks {
+    offset: u64,
+    partial: Vec<u8>,
+    pending: HashMap<String, PendingTask>,
+    /// In the order they were started.
+    pub tasks: Vec<BgTask>,
+}
+
+impl BgTasks {
+    pub fn refresh(&mut self, path: &Path) {
+        let Ok(mut f) = File::open(path) else { return };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < self.offset {
+            *self = BgTasks::default();
+        }
+        if len == self.offset || f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        if f.take(len - self.offset).read_to_end(&mut buf).is_err() {
+            return;
+        }
+        self.offset += buf.len() as u64;
+        self.partial.extend_from_slice(&buf);
+        let data = std::mem::take(&mut self.partial);
+        let mut start = 0;
+        for (i, b) in data.iter().enumerate() {
+            if *b == b'\n' {
+                let raw = &data[start..i];
+                let line = match std::str::from_utf8(raw) {
+                    Ok(s) => std::borrow::Cow::Borrowed(s),
+                    Err(_) => String::from_utf8_lossy(raw),
+                };
+                // Cheap pre-filter: most lines have nothing to do with background tasks.
+                if (line.contains("run_in_background")
+                    || line.contains("Monitor")
+                    || line.contains("backgroundTaskId")
+                    || line.contains("\"taskId\"")
+                    || line.contains(NOTE_TAG))
+                    && let Ok(v) = serde_json::from_str::<Value>(&line)
+                {
+                    self.apply(&v);
+                }
+                start = i + 1;
+            }
+        }
+        self.partial = data[start..].to_vec();
+    }
+
+    fn apply(&mut self, v: &Value) {
+        let at = v["timestamp"].as_str().and_then(parse_timestamp);
+        match v["type"].as_str() {
+            Some("assistant") => {
+                for b in v["message"]["content"].as_array().into_iter().flatten() {
+                    if b["type"] != "tool_use" {
+                        continue;
+                    }
+                    let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) else {
+                        continue;
+                    };
+                    let inp = &b["input"];
+                    let command = inp["command"].as_str().unwrap_or("").to_string();
+                    let kind = match name {
+                        "Bash" if inp["run_in_background"].as_bool() == Some(true) => BgKind::Shell,
+                        "Monitor" => BgKind::Monitor,
+                        _ => continue,
+                    };
+                    let description = inp["description"]
+                        .as_str()
+                        .filter(|d| !d.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| truncate(command.lines().next().unwrap_or(""), 80));
+                    self.pending.insert(
+                        id.to_string(),
+                        PendingTask {
+                            kind,
+                            description,
+                            command,
+                            at,
+                            timeout: inp["timeout_ms"].as_u64().map(Duration::from_millis),
+                        },
+                    );
+                }
+            }
+            Some("user") => {
+                let res = &v["toolUseResult"];
+                let tid = res["backgroundTaskId"]
+                    .as_str()
+                    .or_else(|| res["taskId"].as_str());
+                if let Some(task_id) = tid {
+                    let use_id = v["message"]["content"]
+                        .as_array()
+                        .and_then(|a| a.iter().find_map(|b| b["tool_use_id"].as_str()));
+                    if let Some(p) = use_id.and_then(|u| self.pending.remove(u))
+                        && !self.tasks.iter().any(|t| t.id == task_id)
+                    {
+                        // `persistent` monitors never expire.
+                        let timeout = if res["persistent"].as_bool() == Some(true) {
+                            None
+                        } else {
+                            res["timeoutMs"]
+                                .as_u64()
+                                .map(Duration::from_millis)
+                                .or(p.timeout)
+                        };
+                        self.tasks.push(BgTask {
+                            id: task_id.to_string(),
+                            kind: p.kind,
+                            description: p.description,
+                            command: p.command,
+                            output: res["backgroundOutputPath"].as_str().map(PathBuf::from),
+                            started: p.at.or(at),
+                            timeout,
+                            events: Vec::new(),
+                            events_total: 0,
+                        });
+                    }
+                }
+                self.apply_events(v, at);
+            }
+            _ => self.apply_events(v, at),
+        }
+    }
+
+    /// Monitor events arrive as `<task-notification>` without a status.
+    fn apply_events(&mut self, v: &Value, at: Option<SystemTime>) {
+        let Some(text) = note_text(v) else { return };
+        for n in text.split(NOTE_TAG).skip(1) {
+            let n = n.split("</task-notification>").next().unwrap_or(n);
+            if xml_tag(n, "status").is_some() {
+                continue;
+            }
+            let Some(id) = xml_tag(n, "task-id") else {
+                continue;
+            };
+            let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) else {
+                continue;
+            };
+            let ev = xml_tag(n, "event")
+                .or_else(|| xml_tag(n, "summary"))
+                .unwrap_or("");
+            t.events_total += 1;
+            t.events.push((at, truncate(ev.trim(), 1000)));
+            if t.events.len() > MAX_EVENTS {
+                t.events.remove(0);
+            }
+        }
+    }
 }
 
 fn xml_tag<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
@@ -1243,5 +1444,38 @@ mod tests {
         ] {
             assert_eq!(parse_timestamp(bad), None, "{bad}");
         }
+    }
+    #[test]
+    fn bg_tasks_track_commands_monitors_and_events() {
+        let f = TempFile::new();
+        f.append_lines(&[
+            json!({"type":"assistant","timestamp":"2026-01-01T10:00:00.000Z","message":{"content":[
+                {"type":"tool_use","id":"t1","name":"Bash","input":{"command":"npm run dev","description":"Dev","run_in_background":true}},
+                {"type":"tool_use","id":"t2","name":"Monitor","input":{"command":"tail -f x","description":"Watch","timeout_ms":60000}},
+                {"type":"tool_use","id":"t3","name":"Bash","input":{"command":"ls"}}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1"}]},
+                "toolUseResult":{"backgroundTaskId":"b1","backgroundOutputPath":"/tmp/o.txt"}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2"}]},
+                "toolUseResult":{"taskId":"m1","timeoutMs":60000,"persistent":false}}),
+            json!({"type":"user","timestamp":"2026-01-01T10:00:05.000Z","message":{"content":
+                "<task-notification><task-id>m1</task-id><event>boom</event></task-notification>"}}),
+        ]);
+        let mut b = BgTasks::default();
+        b.refresh(&f.0);
+        assert_eq!(b.tasks.len(), 2, "plain foreground Bash is not a task");
+        assert_eq!(b.tasks[0].kind, BgKind::Shell);
+        assert_eq!(
+            b.tasks[0].output.as_deref(),
+            Some(std::path::Path::new("/tmp/o.txt"))
+        );
+        assert_eq!(b.tasks[1].kind, BgKind::Monitor);
+        assert_eq!(b.tasks[1].events_total, 1);
+        assert_eq!(b.tasks[1].events[0].1, "boom");
+        assert_eq!(b.tasks[1].timeout, Some(Duration::from_millis(60000)));
+        // Incremental: a later refresh adds only the new lines.
+        f.append_lines(&[json!({"type":"user","message":{"content":
+            "<task-notification><task-id>m1</task-id><event>again</event></task-notification>"}})]);
+        b.refresh(&f.0);
+        assert_eq!(b.tasks[1].events_total, 2);
     }
 }

@@ -5,7 +5,9 @@
 //!   ~/.claude/projects/<encoded-cwd>/<session-id>/subagents/agent-<id>.jsonl
 //!   ~/.claude/projects/<encoded-cwd>/<session-id>/subagents/agent-<id>.meta.json
 
-use crate::transcript::{Tail, TailInfo, TaskNote, TaskNotes, read_head, read_tail, truncate};
+use crate::transcript::{
+    BgKind, BgTask, BgTasks, Tail, TailInfo, TaskNote, TaskNotes, read_head, read_tail, truncate,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -82,6 +84,51 @@ pub struct Sub {
     pub outcome: Outcome,
 }
 
+/// How a background task of a session stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskState {
+    Running,
+    Done,
+    Failed,
+    Killed,
+    /// A monitor that reached its time limit.
+    Expired,
+    /// Still "running" by the transcript, but its session has been quiet for long: probably gone.
+    Stale,
+}
+
+impl TaskState {
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskState::Running => "running",
+            TaskState::Done => "done",
+            TaskState::Failed => "failed",
+            TaskState::Killed => "killed",
+            TaskState::Expired => "expired",
+            TaskState::Stale => "stale",
+        }
+    }
+
+    pub fn is_finished(self) -> bool {
+        !matches!(self, TaskState::Running)
+    }
+
+    pub fn is_failure(self) -> bool {
+        matches!(self, TaskState::Failed | TaskState::Killed)
+    }
+}
+
+/// A background shell command or monitor a session started.
+#[derive(Clone, Debug)]
+pub struct Task {
+    pub info: BgTask,
+    pub state: TaskState,
+    /// Claude Code's closing summary, e.g. "... failed with exit code 1".
+    pub summary: String,
+    /// Last sign of life: output written, latest monitor event, or the start.
+    pub activity: SystemTime,
+}
+
 #[derive(Clone, Debug)]
 pub struct Session {
     pub id: String,
@@ -91,6 +138,8 @@ pub struct Session {
     pub mtime: SystemTime,
     pub state: State,
     pub subs: Vec<Sub>,
+    /// Background commands and monitors, in start order.
+    pub tasks: Vec<Task>,
 }
 
 pub fn projects_root() -> PathBuf {
@@ -114,6 +163,33 @@ const NOTE_GRACE: Duration = Duration::from_secs(5);
 
 fn age(t: SystemTime) -> Duration {
     SystemTime::now().duration_since(t).unwrap_or_default()
+}
+
+/// A background task counts as stale when nothing says it ended but its session is this old.
+const TASK_STALE: Duration = Duration::from_secs(12 * 3600);
+
+fn task_state(
+    info: &BgTask,
+    note: Option<&TaskNote>,
+    session_mtime: SystemTime,
+    now: SystemTime,
+) -> TaskState {
+    if let Some(n) = note {
+        return match n.status.as_str() {
+            "failed" => TaskState::Failed,
+            "killed" | "stopped" => TaskState::Killed,
+            _ => TaskState::Done,
+        };
+    }
+    if let (BgKind::Monitor, Some(t), Some(start)) = (info.kind, info.timeout, info.started)
+        && now.duration_since(start).unwrap_or_default() > t
+    {
+        return TaskState::Expired;
+    }
+    if now.duration_since(session_mtime).unwrap_or_default() > TASK_STALE {
+        return TaskState::Stale;
+    }
+    TaskState::Running
 }
 
 fn classify(mtime: SystemTime, tail: Tail) -> State {
@@ -160,6 +236,8 @@ pub struct Scanner {
     tails: HashMap<PathBuf, (SystemTime, TailInfo)>,
     /// Task notifications per parent transcript (session or parent agent).
     notes: HashMap<PathBuf, TaskNotes>,
+    /// Background tasks per session transcript.
+    bgs: HashMap<PathBuf, BgTasks>,
 }
 
 impl Scanner {
@@ -217,6 +295,7 @@ impl Scanner {
             self.heads.remove(&path);
         }
         let tail = self.tail(&path, mtime);
+        let tasks = self.tasks(&path, mtime);
         let mut state = classify(mtime, tail.tail);
         if state == State::Quiet && subs.iter().any(|s| s.state == State::Working) {
             state = State::Working; // parent idles while its subagents work
@@ -233,7 +312,39 @@ impl Scanner {
             mtime,
             state,
             subs,
+            tasks,
         }
+    }
+
+    /// The background tasks the session at `path` started, with their current state.
+    fn tasks(&mut self, path: &Path, session_mtime: SystemTime) -> Vec<Task> {
+        let bg = self.bgs.entry(path.to_path_buf()).or_default();
+        bg.refresh(path);
+        let infos = bg.tasks.clone();
+        let now = SystemTime::now();
+        infos
+            .into_iter()
+            .map(|info| {
+                let note = self.note(path, &info.id);
+                let state = task_state(&info, note.as_ref(), session_mtime, now);
+                let activity = match info.kind {
+                    BgKind::Shell => info
+                        .output
+                        .as_ref()
+                        .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()),
+                    BgKind::Monitor => info.events.last().and_then(|e| e.0),
+                }
+                .or(info.started)
+                .unwrap_or(session_mtime);
+                let summary = note.map(|n| n.summary).unwrap_or_default();
+                Task {
+                    info,
+                    state,
+                    summary,
+                    activity,
+                }
+            })
+            .collect()
     }
 
     fn tail(&mut self, path: &Path, mtime: SystemTime) -> TailInfo {
@@ -574,6 +685,7 @@ mod tests {
         TaskNote {
             status: status.into(),
             at,
+            summary: String::new(),
         }
     }
 

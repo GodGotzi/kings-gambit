@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Background commands (Bash `run_in_background`) and Monitors are listed under their session like
+  subagents, with `$` / `◉` icons, state and age. The detail view shows the output tail or the
+  monitor's events. Also in `kg ls` and `kg ls --json` (`tasks`).
 - sudo and interactive commands for Claude (the Bash tool has no terminal):
   - `kg askpass`, a `SUDO_ASKPASS` helper: `sudo -A` asks for the password in kg (prompt shows the
     command). The password goes over kg's private socket straight to sudo; it never reaches
