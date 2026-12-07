@@ -370,6 +370,27 @@ pub fn tail_lines(log: &Path, n: usize) -> String {
     all[all.len().saturating_sub(n)..].concat()
 }
 
+/// Delete one shell's log (with its rotated part) and metadata, e.g. when sharing stops.
+pub fn remove(name: &str) {
+    remove_in(&dir(), name)
+}
+
+pub fn remove_in(dir: &Path, name: &str) {
+    let log = log_path_in(dir, name);
+    let _ = std::fs::remove_file(log.with_extension("log.1"));
+    let _ = std::fs::remove_file(&log);
+    let _ = std::fs::remove_file(meta_path_in(dir, name));
+}
+
+/// True if a log or metadata file for `name` exists (the name is taken on disk).
+pub fn exists_in(dir: &Path, name: &str) -> bool {
+    log_path_in(dir, name).exists() || meta_path_in(dir, name).exists()
+}
+
+pub fn exists(name: &str) -> bool {
+    exists_in(&dir(), name)
+}
+
 /// Remove logs and metadata of shells untouched for `KEEP`.
 pub fn prune_in(dir: &Path, now: SystemTime) {
     for s in list_in(dir) {
@@ -455,6 +476,11 @@ mod tests {
         assert_eq!(tail_lines(&log_path_in(&d, "run-1"), 1), "after\n");
         assert!(tail_lines(&log_path_in(&d, "run-1"), 3).contains("after"));
 
+        assert!(exists_in(&d, "run-1"));
+        remove_in(&d, "run-1");
+        assert!(!exists_in(&d, "run-1") && !d.join("run-1.log.1").exists());
+        write_meta_in(&d, &meta).unwrap();
+        LogWriter::create_in(&d, "run-1").unwrap();
         prune_in(&d, SystemTime::now() + KEEP + Duration::from_secs(60));
         assert!(list_in(&d).is_empty());
         let _ = std::fs::remove_dir_all(&d);

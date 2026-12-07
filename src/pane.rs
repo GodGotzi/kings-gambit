@@ -1,5 +1,6 @@
 //! A Claude Code process running inside kg, on its own pseudo-terminal.
 
+use crate::shelllog::LogWriter;
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -19,7 +20,12 @@ pub struct Signals {
     pub bell: AtomicBool,
     /// New output arrived since the last frame.
     pub dirty: AtomicBool,
+    /// The reader thread reached the end of the output (all of it was processed).
+    pub eof: AtomicBool,
 }
+
+/// Where a shared shell's raw output goes besides the screen (see `Pane::start_capture`).
+type Capture = Arc<Mutex<Option<LogWriter>>>;
 
 pub struct Bell(Arc<Signals>);
 
@@ -32,7 +38,7 @@ impl vt100::Callbacks for Bell {
     }
 }
 
-/// How to start Claude in a pane.
+/// What to start in a pane: Claude (new, resumed, forked) or a plain terminal.
 pub enum Launch {
     New,
     Resume(String),
@@ -41,9 +47,34 @@ pub enum Launch {
         parent: String,
         prompt: Option<String>,
     },
+    /// A command (`kg run`), its output captured into `log` from the first byte.
+    Command {
+        name: String,
+        argv: Vec<String>,
+        log: Option<LogWriter>,
+    },
+    /// The user's interactive shell (see `default_shell`).
+    Shell {
+        name: String,
+        log: Option<LogWriter>,
+    },
+}
+
+/// The user's shell: `$SHELL` (else /bin/sh); on Windows `COMSPEC` (else cmd.exe).
+pub fn default_shell() -> String {
+    let (var, fallback) = if cfg!(windows) {
+        ("COMSPEC", "cmd.exe")
+    } else {
+        ("SHELL", "/bin/sh")
+    };
+    std::env::var(var)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| fallback.to_string())
 }
 
 pub struct Pane {
+    /// The Claude session id, or the name of a shell pane.
     pub session_id: String,
     pub cwd: PathBuf,
     pub parser: Arc<Mutex<vt100::Parser<Bell>>>,
@@ -52,6 +83,10 @@ pub struct Pane {
     master: Master,
     child: Proc,
     pub exited: Option<String>,
+    /// Exit code once the process ended: its code, 128+N when killed by signal N,
+    /// -1 when unknown.
+    pub exit_code: Option<i32>,
+    capture: Capture,
     size: (u16, u16),
 }
 
@@ -77,9 +112,22 @@ impl Pane {
                 pixel_height: 0,
             })
             .context("opening a pseudo-terminal")?;
-        let claude = std::env::var("KG_CLAUDE").unwrap_or_else(|_| "claude".into());
-        let mut cmd = CommandBuilder::new(claude);
+        let claude = || std::env::var("KG_CLAUDE").unwrap_or_else(|_| "claude".into());
         let mut first_prompt = None;
+        let mut log = None;
+        let mut is_claude = true;
+        let mut cmd = match &launch {
+            Launch::Command { argv, .. } => {
+                let Some((prog, args)) = argv.split_first() else {
+                    anyhow::bail!("empty command");
+                };
+                let mut c = CommandBuilder::new(prog);
+                c.args(args);
+                c
+            }
+            Launch::Shell { .. } => CommandBuilder::new(default_shell()),
+            _ => CommandBuilder::new(claude()),
+        };
         let session_id = match launch {
             Launch::New => {
                 let id = uuid::Uuid::new_v4().to_string();
@@ -97,17 +145,29 @@ impl Pane {
                 first_prompt = prompt;
                 id
             }
+            Launch::Command { name, log: l, .. } | Launch::Shell { name, log: l } => {
+                log = l;
+                is_claude = false;
+                name
+            }
         };
-        cmd.args(extra_args);
-        if let Some(p) = first_prompt {
-            cmd.arg(p);
+        if is_claude {
+            cmd.args(extra_args);
+            if let Some(p) = first_prompt {
+                cmd.arg(p);
+            }
+            cmd.env("KG_SESSION", &session_id);
         }
         cmd.cwd(&cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        cmd.env("KG_SESSION", &session_id);
         cmd.env_remove("KG_HANDOVER");
-        let child = pty.slave.spawn_command(cmd).context("starting claude")?;
+        let what = if is_claude {
+            "starting claude"
+        } else {
+            "starting the command"
+        };
+        let child = pty.slave.spawn_command(cmd).context(what)?;
         drop(pty.slave);
 
         let signals = Arc::new(Signals::default());
@@ -119,7 +179,8 @@ impl Pane {
         )));
         let reader = pty.master.try_clone_reader()?;
         let writer = pty.master.take_writer()?;
-        start_reader(reader, parser.clone(), signals.clone());
+        let capture: Capture = Arc::new(Mutex::new(log));
+        start_reader(reader, parser.clone(), signals.clone(), capture.clone());
         Ok(Self {
             session_id,
             cwd,
@@ -129,6 +190,8 @@ impl Pane {
             master: Master::Portable(pty.master),
             child: Proc::Portable(child),
             exited: None,
+            exit_code: None,
+            capture,
             size: (rows, cols),
         })
     }
@@ -178,7 +241,13 @@ impl Pane {
             5000,
             Bell(signals.clone()),
         )));
-        start_reader(Box::new(reader), parser.clone(), signals.clone());
+        let capture: Capture = Arc::new(Mutex::new(None));
+        start_reader(
+            Box::new(reader),
+            parser.clone(),
+            signals.clone(),
+            capture.clone(),
+        );
         let pane = Self {
             session_id: h.session_id,
             cwd: h.cwd,
@@ -188,6 +257,8 @@ impl Pane {
             master: Master::Raw(fd),
             child: Proc::Pid(h.pid),
             exited: None,
+            exit_code: None,
+            capture,
             size: (h.rows, h.cols),
         };
         // Our screen starts blank: a size change makes Claude redraw itself.
@@ -213,7 +284,12 @@ impl Pane {
         match &mut self.child {
             Proc::Portable(c) => {
                 if let Ok(Some(status)) = c.try_wait() {
-                    self.exited = Some(format!("exited ({})", status.exit_code()));
+                    let code = match status.signal() {
+                        Some(name) => signal_number(name).map_or(-1, |n| 128 + n),
+                        None => i32::try_from(status.exit_code()).unwrap_or(-1),
+                    };
+                    self.exit_code = Some(code);
+                    self.exited = Some(format!("exited ({code})"));
                 }
             }
             #[cfg(unix)]
@@ -223,15 +299,42 @@ impl Pane {
                 if r == *pid {
                     let code = if libc::WIFEXITED(status) {
                         libc::WEXITSTATUS(status)
+                    } else if libc::WIFSIGNALED(status) {
+                        128 + libc::WTERMSIG(status)
                     } else {
                         -1
                     };
+                    self.exit_code = Some(code);
                     self.exited = Some(format!("exited ({code})"));
                 } else if r < 0 {
+                    self.exit_code = Some(-1);
                     self.exited = Some("exited".into());
                 }
             }
         }
+    }
+
+    /// Also send the output to `log` (raw bytes, as they arrive). With `dump_screen`,
+    /// the current screen text is written first, so the log starts with what the user
+    /// sees now; nothing is lost or doubled in between.
+    pub fn start_capture(&self, mut log: LogWriter, dump_screen: bool) -> std::io::Result<()> {
+        let mut cap = self.capture.lock().unwrap();
+        if dump_screen {
+            let mut text = self.parser.lock().unwrap().screen().contents();
+            let trimmed = text.trim_end().len();
+            text.truncate(trimmed);
+            if !text.is_empty() {
+                text.push('\n');
+                log.write_plain(text.as_bytes())?;
+            }
+        }
+        *cap = Some(log);
+        Ok(())
+    }
+
+    /// Stop sending output to the log (the log file itself is left alone).
+    pub fn stop_capture(&self) {
+        *self.capture.lock().unwrap() = None;
     }
 
     pub fn kill(&mut self) {
@@ -424,6 +527,7 @@ fn start_reader(
     mut reader: Box<dyn Read + Send>,
     parser: Arc<Mutex<vt100::Parser<Bell>>>,
     signals: Arc<Signals>,
+    capture: Capture,
 ) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 16384];
@@ -431,12 +535,40 @@ fn start_reader(
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    // Capture lock first (same order as start_capture), so a screen
+                    // dump and the stream after it never overlap or miss bytes.
+                    let mut cap = capture.lock().unwrap();
                     parser.lock().unwrap().process(&buf[..n]);
+                    if let Some(log) = cap.as_mut()
+                        && log.write_raw(&buf[..n]).is_err()
+                    {
+                        *cap = None; // disk full or log removed: stop quietly
+                    }
+                    drop(cap);
                     signals.dirty.store(true, Ordering::Relaxed);
                 }
             }
         }
+        signals.eof.store(true, Ordering::Relaxed);
     });
+}
+
+/// The signal number behind a name from `strsignal` (how portable-pty reports it).
+#[cfg(unix)]
+fn signal_number(name: &str) -> Option<i32> {
+    if let Some(n) = name.strip_prefix("Signal ").and_then(|n| n.parse().ok()) {
+        return Some(n);
+    }
+    (1..65).find(|&n| {
+        // SAFETY: strsignal returns a pointer to a static or thread-local string.
+        let p = unsafe { libc::strsignal(n) };
+        !p.is_null() && unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy() == name
+    })
+}
+
+#[cfg(not(unix))]
+fn signal_number(_name: &str) -> Option<i32> {
+    None
 }
 
 fn color(c: vt100::Color) -> Color {
