@@ -1,5 +1,4 @@
 //! Output logs of *shared* shell panes, so Claude can read what happened in them
-#![allow(dead_code)] // wired up by kg askpass/run and the TUI (next commits)
 //! (`kg shell tail`). Only terminal output is written, never keystrokes; password
 //! prompts do not echo, so passwords never reach a log.
 //!
@@ -41,6 +40,7 @@ pub fn log_path_in(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{}.log", sanitize(name)))
 }
 
+#[allow(dead_code)] // part of the log API; only tests use it directly
 pub fn log_path(name: &str) -> PathBuf {
     log_path_in(&dir(), name)
 }
@@ -119,6 +119,7 @@ impl AnsiStripper {
 }
 
 /// Strip a whole buffer at once.
+#[cfg(test)]
 pub fn strip(input: &[u8]) -> String {
     let mut out = Vec::new();
     AnsiStripper::default().feed(input, &mut out);
@@ -155,6 +156,7 @@ impl LogWriter {
         })
     }
 
+    #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -282,6 +284,7 @@ pub struct ShellInfo {
 }
 
 /// Shared shells with a log, most recently written first.
+#[allow(dead_code)] // `kg shell list` uses list_in with the state dir
 pub fn list() -> Vec<ShellInfo> {
     list_in(&dir())
 }

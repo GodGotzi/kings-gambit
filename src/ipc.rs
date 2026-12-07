@@ -1,5 +1,4 @@
 //! Local IPC between kg's helper commands (`kg askpass`, `kg run`) and the running TUI.
-#![allow(dead_code)] // wired up by kg askpass/run and the TUI (next commits)
 //!
 //! The TUI listens on a Unix socket in kg's private state directory (mode 0700, the
 //! socket itself 0600). A client sends one request as a JSON line and reads JSON line
@@ -182,11 +181,6 @@ mod unix {
     }
 
     impl Client {
-        /// Connect to the TUI; fails when no kg TUI is running.
-        pub fn connect() -> io::Result<Client> {
-            Self::connect_to(&socket_path())
-        }
-
         pub fn connect_to(path: &std::path::Path) -> io::Result<Client> {
             let s = UnixStream::connect(path)?;
             Ok(Client {
