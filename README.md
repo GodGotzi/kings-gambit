@@ -30,6 +30,9 @@ End*, which splits his mind into parallel threads. That is the whole connection.
   inactive. Finished and idle things fold away, so the board shows what is happening *now*.
 - **Full live transcripts** of any session or subagent: text, thinking, tool calls and results.
   Read-only; `kg` never writes to Claude's files.
+- **Files panel and diff tab**: the project tree of the selected session with git status and
+  `+N −M` per file and folder; click a file to see its diff. Works in a parent folder of several
+  repos too, and shows a plain tree where there is no git (`.gitignore` respected).
 - **Embedded terminals**: start or resume Claude sessions inside `kg` and switch between them.
   No tmux needed.
 - **Forks**: a second agent with the same context, running in parallel, known to the main agent.
@@ -60,6 +63,13 @@ finished ones fold away; failures are marked ✗.</td>
 <td align="center"><b>Forks.</b> A parallel agent with the same context, nested under its main
 session together with its own subagents.</td>
 <td align="center"><b>Usage.</b> <code>Ctrl+U</code> shows plan limits and token totals.</td>
+</tr>
+<tr>
+<td colspan="2"><img src="docs/img/diff.png" alt="The files panel with change counts and the diff of the selected file next to the transcript tabs"></td>
+</tr>
+<tr>
+<td colspan="2" align="center"><b>Files and diffs.</b> The selected session's project tree with git status and
+line counts; click a file to open its diff (unified or side by side) in a tab.</td>
 </tr>
 </table>
 
@@ -138,6 +148,8 @@ alacritty and most terminals).
 | `Enter`            | Open: focus a kg-run session's terminal, or resume a session from another terminal inside `kg` |
 | `n`                | New session in the launch directory                                 |
 | `f`                | Fork the selected session (see below)                               |
+| `t`                | Focus the Files panel (`c` changed only, `n` next change, `Enter` opens the diff) |
+| `Ctrl+U`           | Usage: plan limits and token totals                                 |
 | `b`                | Send a fork's result back to its main session                       |
 | `x`                | Close a kg-run session (press twice)                                |
 | `Tab`              | Switch Terminal / Log                                               |

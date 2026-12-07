@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Generate a fictional Claude Code workspace for README screenshots.
 
-    scripts/demo-data.py OUT_DIR
+    scripts/demo-data.py OUT_DIR [PROJECT_DIR]
 
 Creates OUT_DIR/claude (use as CLAUDE_CONFIG_DIR) and OUT_DIR/state (use as XDG_STATE_HOME):
 five fictional sessions, their subagents, a fork, a failed subagent and a plan-limit file source.
+With PROJECT_DIR it also creates a small git repository there (committed files plus uncommitted
+changes) that the sessions use as their working directory, for the Files panel and the diff tab.
 Nothing here comes from real sessions. States follow file modification times, so run the
 screenshot right after generating.
 """
-import json, os, sys, time, uuid, datetime, shutil
+import json, os, subprocess, sys, time, uuid, datetime, shutil
 
 out = sys.argv[1]
 shutil.rmtree(out, ignore_errors=True)
@@ -16,8 +18,61 @@ proj = f"{out}/claude/projects/-home-dev-acme-api"
 os.makedirs(proj)
 os.makedirs(f"{out}/state/kg")
 NOW = time.time()
-CWD = "/home/dev/acme-api"
+PROJECT = sys.argv[2] if len(sys.argv) > 2 else None
+CWD = PROJECT or "/home/dev/acme-api"
 _n = [0]
+
+
+def make_project(root):
+    """A small Rust service as a git repo: one commit plus uncommitted work in progress."""
+    shutil.rmtree(root, ignore_errors=True)
+    files = {
+        "Cargo.toml": '[package]\nname = "acme-api"\nversion = "2.4.0"\nedition = "2021"\n',
+        ".gitignore": "target/\n*.log\n",
+        "README.md": "# acme-api\n\nInternal REST + websocket API.\n",
+        "src/main.rs": "fn main() {\n    acme_api::serve();\n}\n",
+        "src/lib.rs": "pub mod http;\npub mod ws;\n\npub fn serve() {}\n",
+        "src/http/mod.rs": "pub mod auth;\npub mod routes;\n",
+        "src/http/auth.rs": "use jsonwebtoken::{decode, DecodingKey, Validation};\n\npub fn verify_token(req: &Request) -> Result<Claims, AuthError> {\n    let raw = req.bearer().ok_or(AuthError::Missing)?;\n    let key = DecodingKey::from_secret(config().jwt_secret.as_bytes());\n    decode::<Claims>(raw, &key, &Validation::default())\n        .map(|d| d.claims)\n        .map_err(AuthError::from)\n}\n",
+        "src/http/routes.rs": "pub fn routes() {}\n",
+        "src/ws/mod.rs": "pub mod handshake;\n",
+        "src/ws/handshake.rs": "pub fn upgrade(req: Request) -> Result<Socket> {\n    verify_token(&req)?;\n    Ok(Socket::new())\n}\n",
+        "tests/auth_it.rs": "#[test]\nfn rejects_expired() {\n    assert!(verify_token(&expired()).is_err());\n}\n",
+        "tests/e2e/login.rs": "async fn login_redirects_after_sso() {\n    let page = browser.new_page().await?;\n    page.goto(SSO_URL).await?;\n    sleep(Duration::from_millis(50)).await; // wait for cookie\n    assert_eq!(page.url(), HOME);\n}\n",
+        "docs/architecture.md": "# Architecture\n\nHTTP and websocket share one auth layer.\n",
+    }
+    for rel, body in files.items():
+        os.makedirs(os.path.dirname(f"{root}/{rel}") or root, exist_ok=True)
+        open(f"{root}/{rel}", "w").write(body)
+    git = ["git", "-c", "user.name=Demo", "-c", "user.email=demo@example.com", "-c", "commit.gpgsign=false"]
+    for cmd in (["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "Initial commit"]):
+        subprocess.run(git + cmd, cwd=root, check=True)
+    # work in progress (what the demo sessions are doing)
+    def edit(rel, old, new):
+        p = f"{root}/{rel}"
+        text = open(p).read()
+        assert old in text, rel
+        open(p, "w").write(text.replace(old, new))
+    edit("src/http/auth.rs", "decode::<Claims>(raw, &key, &Validation::default())\n        .map(|d| d.claims)\n        .map_err(AuthError::from)",
+         "crate::auth::verify::decode_claims(raw, &key)")
+    edit("src/lib.rs", "pub mod http;", "pub mod auth;\npub mod http;")
+    edit("tests/auth_it.rs", "verify_token(&expired())", "auth::verify::check(&expired())")
+    edit("tests/e2e/login.rs", "sleep(Duration::from_millis(50)).await; // wait for cookie", "page.wait_for_url(HOME).await?;")
+    edit("README.md", "Internal REST + websocket API.\n", "Internal REST + websocket API.\n\n## Auth\n\nTokens are verified by `auth::verify`.\n")
+    os.makedirs(f"{root}/src/auth", exist_ok=True)
+    open(f"{root}/src/auth/mod.rs", "w").write("pub mod verify;\n")
+    open(f"{root}/src/auth/verify.rs", "w").write(
+        "use jsonwebtoken::{decode, DecodingKey, Validation};\n\n"
+        "pub fn decode_claims(raw: &str, key: &DecodingKey) -> Result<Claims, AuthError> {\n"
+        "    decode::<Claims>(raw, key, &Validation::default())\n"
+        "        .map(|d| d.claims)\n        .map_err(AuthError::from)\n}\n\n"
+        "pub fn check(req: &Request) -> Result<Claims, AuthError> {\n"
+        "    let raw = req.bearer().ok_or(AuthError::Missing)?;\n"
+        "    decode_claims(raw, &key_from_config())\n}\n")
+
+
+if PROJECT:
+    make_project(PROJECT)
 
 
 def iso(t):
