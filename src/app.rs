@@ -524,39 +524,14 @@ impl App {
             .iter()
             .filter(|s| !nested.contains(s.id.as_str()))
             .partition(|s| !is_older(s));
-        let mut push = |s: &Session, rows: &mut Vec<Key>| {
-            rows.push(Key::Session(s.id.clone()));
-            let (active, finished): (Vec<_>, Vec<_>) = s.subs.iter().partition(|x| sub_visible(x));
-            let mut children: Vec<Key> = self
-                .forks
-                .iter()
-                .filter(|f| f.parent == s.id && self.sessions.iter().any(|x| x.id == f.id))
-                .map(|f| Key::Session(f.id.clone()))
-                .collect();
-            children.extend(active.iter().map(|x| Key::Sub(s.id.clone(), x.id.clone())));
-            if !finished.is_empty() {
-                children.push(Key::Finished(s.id.clone()));
-                if self.open_finished.contains(&s.id) {
-                    children.extend(
-                        finished
-                            .iter()
-                            .map(|x| Key::Sub(s.id.clone(), x.id.clone())),
-                    );
-                }
-            }
-            if let Some(k) = children.last() {
-                last.insert(k.clone());
-            }
-            rows.extend(children);
-        };
         for s in live {
-            push(s, &mut rows);
+            self.push_session(s, &mut rows, &mut last, 0);
         }
         if !older.is_empty() {
             rows.push(Key::Older);
             if self.show_older {
                 for s in older {
-                    push(s, &mut rows);
+                    self.push_session(s, &mut rows, &mut last, 0);
                 }
             }
         }
@@ -571,6 +546,64 @@ impl App {
             self.sel = parent
                 .filter(|p| self.rows.contains(p))
                 .or_else(|| self.rows.first().cloned());
+        }
+    }
+
+    /// A session row followed by its children: forks (each with its own subagents,
+    /// recursively), active subagents, then the fold of finished ones.
+    fn push_session(
+        &self,
+        s: &Session,
+        rows: &mut Vec<Key>,
+        last: &mut HashSet<Key>,
+        depth: usize,
+    ) {
+        rows.push(Key::Session(s.id.clone()));
+        let (active, finished): (Vec<_>, Vec<_>) = s.subs.iter().partition(|x| sub_visible(x));
+        let forks: Vec<&Session> = self
+            .forks
+            .iter()
+            .filter(|f| f.parent == s.id)
+            .filter_map(|f| self.sessions.iter().find(|x| x.id == f.id))
+            .collect();
+        let mut siblings: Vec<Key> = forks.iter().map(|f| Key::Session(f.id.clone())).collect();
+        siblings.extend(active.iter().map(|x| Key::Sub(s.id.clone(), x.id.clone())));
+        if !finished.is_empty() {
+            siblings.push(Key::Finished(s.id.clone()));
+        }
+        if let Some(k) = siblings.last() {
+            last.insert(k.clone());
+        }
+        for f in forks {
+            if depth < 4 {
+                self.push_session(f, rows, last, depth + 1);
+            }
+        }
+        rows.extend(active.iter().map(|x| Key::Sub(s.id.clone(), x.id.clone())));
+        if !finished.is_empty() {
+            rows.push(Key::Finished(s.id.clone()));
+            if self.open_finished.contains(&s.id) {
+                rows.extend(
+                    finished
+                        .iter()
+                        .map(|x| Key::Sub(s.id.clone(), x.id.clone())),
+                );
+            }
+        }
+    }
+
+    /// Left margin of a session's child rows: wider under a nested fork so its
+    /// subagents hang below the fork's own row.
+    fn lead(&self, sid: &str) -> String {
+        let nested = self
+            .fork_of(sid)
+            .is_some_and(|f| self.session(&f.parent).is_some());
+        if !nested {
+            "   ".into()
+        } else if self.last_child.contains(&Key::Session(sid.to_string())) {
+            "      ".into()
+        } else {
+            "   │  ".into()
         }
     }
 
@@ -1823,7 +1856,10 @@ impl App {
                 };
                 vec![Line::from(fit(
                     vec![
-                        Span::styled(format!("   {indent}{branch} "), Style::default().fg(DIM)),
+                        Span::styled(
+                            format!("{}{indent}{branch} ", self.lead(sid)),
+                            Style::default().fg(DIM),
+                        ),
                         Span::styled(
                             if sub.outcome.is_failure() {
                                 "✗ "
@@ -1856,7 +1892,10 @@ impl App {
                 };
                 let word = if n == 1 { "subagent" } else { "subagents" };
                 vec![Line::from(vec![
-                    Span::styled(format!("   {branch} "), Style::default().fg(DIM)),
+                    Span::styled(
+                        format!("{}{branch} ", self.lead(sid)),
+                        Style::default().fg(DIM),
+                    ),
                     Span::styled(if open { "▾ " } else { "▸ " }, Style::default().fg(ACCENT)),
                     Span::styled(
                         format!("{n} finished {word}"),

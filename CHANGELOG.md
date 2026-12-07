@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- A forked session now shows its own subagents (and its folded finished ones) nested under the fork
+  row in the session list.
+
 ## [0.2.0] - 2026-12-07
 
 Stable on Linux and macOS; native Windows now compiles (checked in CI, not yet run on a real
