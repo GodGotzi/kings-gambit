@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 description = "King's Gambit: a terminal harness to command many Claude Code agents and watch their subagents"
 license = "GPL-3.0-or-later"
+exclude = ["docs/img/", ".github/", "packaging/", "scripts/"]
 repository = "https://github.com/GodGotzi/kings-gambit"
 readme = "README.md"
 keywords = ["claude", "tui", "agents", "terminal", "ratatui"]

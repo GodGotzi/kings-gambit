@@ -2,7 +2,7 @@
 
 `kg` is a single Rust binary. To build it you need Rust 1.89 or newer (the `rust-version` in
 `Cargo.toml`); to run it, the `claude` CLI and a terminal with truecolor and a font that has
-box-drawing glyphs. From v0.2 on, prebuilt binaries and packages are available too (see below).
+box-drawing glyphs. Prebuilt binaries (v0.2.0 and later) are available too, see below.
 
 | Platform | Status |
 |----------|--------|
@@ -10,9 +10,7 @@ box-drawing glyphs. From v0.2 on, prebuilt binaries and packages are available t
 | macOS | Should build and run (all dependencies are cross-platform). Untested by the author. Desktop notifications do **not** work yet. |
 | Windows | Native build compiles but has never been run (see below). Use WSL2, which behaves like Linux. |
 
-## Prebuilt binaries (from v0.2)
-
-> Available once v0.2.0 is tagged. Until then, build from source (see the platform sections below).
+## Prebuilt binaries
 
 Every tagged release on [GitHub Releases](https://github.com/GodGotzi/kings-gambit/releases) has
 tarballs for:
