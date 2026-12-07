@@ -1,0 +1,21 @@
+pkgbase = kings-gambit-git
+	pkgdesc = Terminal harness to command many Claude Code agents and watch their subagents (binary: kg)
+	pkgver = 0.1.0.r4.g4f02837
+	pkgrel = 1
+	url = https://github.com/GodGotzi/kings-gambit
+	arch = x86_64
+	arch = aarch64
+	license = GPL-3.0-or-later
+	makedepends = cargo
+	makedepends = git
+	depends = gcc-libs
+	depends = glibc
+	optdepends = libnotify: desktop notifications (notify-send)
+	optdepends = hyprland: focus kg when a notification is clicked
+	provides = kings-gambit
+	conflicts = kings-gambit
+	options = !lto
+	source = kings-gambit::git+https://github.com/GodGotzi/kings-gambit.git
+	sha256sums = SKIP
+
+pkgname = kings-gambit-git

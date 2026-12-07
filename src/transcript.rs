@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Debug)]
 pub enum Item {
@@ -13,8 +14,14 @@ pub enum Item {
     Prompt(String),
     Text(String),
     Thinking(String),
-    Tool { name: String, summary: String },
-    Result { text: String, is_error: bool },
+    Tool {
+        name: String,
+        summary: String,
+    },
+    Result {
+        text: String,
+        is_error: bool,
+    },
 }
 
 /// A transcript file followed incrementally.
@@ -54,7 +61,9 @@ impl Transcript {
 
     /// Read whatever was appended since the last call.
     pub fn refresh(&mut self) {
-        let Ok(mut f) = File::open(&self.path) else { return };
+        let Ok(mut f) = File::open(&self.path) else {
+            return;
+        };
         let Ok(meta) = f.metadata() else { return };
         let len = meta.len();
         if len < self.offset {
@@ -116,7 +125,9 @@ impl Transcript {
                             }
                             Some("tool_result") => {
                                 let mut text = content_text(&b["content"]);
-                                let tool = b["tool_use_id"].as_str().and_then(|id| self.tool_names.get(id));
+                                let tool = b["tool_use_id"]
+                                    .as_str()
+                                    .and_then(|id| self.tool_names.get(id));
                                 if tool.is_some_and(|t| TERSE_RESULT_TOOLS.contains(&t.as_str())) {
                                     text = truncate(text.lines().next().unwrap_or("").trim(), 100);
                                 }
@@ -133,9 +144,10 @@ impl Transcript {
             Some("assistant") => {
                 let msg = &v["message"];
                 if let Some(m) = msg["model"].as_str()
-                    && !m.starts_with('<') {
-                        self.model = Some(m.to_string());
-                    }
+                    && !m.starts_with('<')
+                {
+                    self.model = Some(m.to_string());
+                }
                 if let (Some(id), Some(t)) =
                     (msg["id"].as_str(), msg["usage"]["output_tokens"].as_u64())
                 {
@@ -157,7 +169,9 @@ impl Transcript {
                                 }
                             }
                             Some("tool_use") => {
-                                if let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) {
+                                if let (Some(id), Some(name)) =
+                                    (b["id"].as_str(), b["name"].as_str())
+                                {
                                     self.tool_names.insert(id.to_string(), name.to_string());
                                 }
                                 self.items.push(Item::Tool {
@@ -205,8 +219,16 @@ fn content_text(c: &Value) -> String {
 
 pub fn tool_summary(input: &Value) -> String {
     for key in [
-        "description", "command", "file_path", "path", "pattern", "url", "query", "prompt",
-        "skill", "subagent_type",
+        "description",
+        "command",
+        "file_path",
+        "path",
+        "pattern",
+        "url",
+        "query",
+        "prompt",
+        "skill",
+        "subagent_type",
     ] {
         if let Some(s) = input.get(key).and_then(Value::as_str) {
             let one_line = s.lines().next().unwrap_or("").to_string();
@@ -227,7 +249,7 @@ pub fn truncate(s: &str, max: usize) -> String {
 }
 
 /// What a transcript's tail says about its agent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tail {
     /// The last assistant turn ended normally: it is the human's (or parent's) turn.
     EndTurn,
@@ -235,22 +257,50 @@ pub enum Tail {
     PendingTool,
     /// Something else (a tool result, a prompt): the model is presumably working.
     Other,
+    #[default]
     Empty,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct TailInfo {
     pub tail: Tail,
     pub ai_title: Option<String>,
     /// The tool call in flight, e.g. "Bash  cargo test" (only while working).
     pub activity: Option<String>,
+    /// The last entry is an API error Claude Code gave up on (`isApiErrorMessage`,
+    /// e.g. a usage limit): the agent stopped there.
+    pub api_error: bool,
+    /// The last entry is "[Request interrupted …]": the agent was stopped.
+    pub interrupted: bool,
+}
+
+/// Whether a user entry is the "[Request interrupted by user…]" marker written
+/// when an agent is stopped (Esc, TaskStop, or the parent killing it).
+fn is_interrupt(v: &Value) -> bool {
+    let c = &v["message"]["content"];
+    let starts = |s: &str| s.trim_start().starts_with("[Request interrupted");
+    match c {
+        Value::String(s) => starts(s),
+        Value::Array(a) => a
+            .iter()
+            .any(|b| b["type"] == "text" && b["text"].as_str().is_some_and(starts)),
+        _ => false,
+    }
+}
+
+/// Whether an assistant entry is a synthetic API error message.
+fn is_api_error(v: &Value) -> bool {
+    v["isApiErrorMessage"].as_bool() == Some(true)
+        || v.get("apiError").is_some_and(|e| !e.is_null())
 }
 
 /// Read the last chunk of a JSONL file and classify it.
 pub fn read_tail(path: &Path) -> TailInfo {
     const CHUNK: u64 = 96 * 1024;
-    let mut info = TailInfo { tail: Tail::Empty, ai_title: None, activity: None };
-    let Ok(mut f) = File::open(path) else { return info };
+    let mut info = TailInfo::default();
+    let Ok(mut f) = File::open(path) else {
+        return info;
+    };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let start = len.saturating_sub(CHUNK);
     if f.seek(SeekFrom::Start(start)).is_err() {
@@ -266,7 +316,9 @@ pub fn read_tail(path: &Path) -> TailInfo {
         lines.next(); // probably cut in half
     }
     for line in lines {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
         match v["type"].as_str() {
             Some("ai-title") => {
                 if let Some(t) = v["aiTitle"].as_str() {
@@ -281,7 +333,11 @@ pub fn read_tail(path: &Path) -> TailInfo {
                         let has_tool = v["message"]["content"]
                             .as_array()
                             .is_some_and(|a| a.iter().any(|b| b["type"] == "tool_use"));
-                        if has_tool { Tail::PendingTool } else { Tail::Other }
+                        if has_tool {
+                            Tail::PendingTool
+                        } else {
+                            Tail::Other
+                        }
                     }
                 };
                 let last_tool = v["message"]["content"].as_array().and_then(|a| {
@@ -290,10 +346,18 @@ pub fn read_tail(path: &Path) -> TailInfo {
                         truncate(&format!("{name}  {}", tool_summary(&b["input"])), 80)
                     })
                 });
-                info.activity = if info.tail == Tail::EndTurn { None } else { last_tool };
+                info.activity = if info.tail == Tail::EndTurn {
+                    None
+                } else {
+                    last_tool
+                };
+                info.api_error = is_api_error(&v);
+                info.interrupted = false;
             }
             Some("user") if v.get("isMeta").and_then(Value::as_bool) != Some(true) => {
                 info.tail = Tail::Other;
+                info.api_error = false;
+                info.interrupted = is_interrupt(&v);
             }
             _ => {}
         }
@@ -301,9 +365,142 @@ pub fn read_tail(path: &Path) -> TailInfo {
     info
 }
 
+/// A `<task-notification>` a parent received when one of its background tasks
+/// (a subagent, or a background command) stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskNote {
+    /// As Claude Code writes it: "completed", "failed" or "killed".
+    pub status: String,
+    /// When the notification was written (the entry's `timestamp`).
+    pub at: Option<SystemTime>,
+}
+
+/// The task notifications in one transcript, read incrementally like [`Transcript`].
+/// A task that stops several times (resumed with SendMessage) keeps its latest note.
+#[derive(Default)]
+pub struct TaskNotes {
+    offset: u64,
+    partial: Vec<u8>,
+    pub by_task: HashMap<String, TaskNote>,
+}
+
+const NOTE_TAG: &str = "<task-notification>";
+
+impl TaskNotes {
+    /// Read whatever was appended to `path` since the last call.
+    pub fn refresh(&mut self, path: &Path) {
+        let Ok(mut f) = File::open(path) else { return };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < self.offset {
+            *self = TaskNotes::default();
+        }
+        if len == self.offset || f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        if f.take(len - self.offset).read_to_end(&mut buf).is_err() {
+            return;
+        }
+        self.offset += buf.len() as u64;
+        self.partial.extend_from_slice(&buf);
+        let data = std::mem::take(&mut self.partial);
+        let mut start = 0;
+        for (i, b) in data.iter().enumerate() {
+            if *b == b'\n' {
+                let raw = &data[start..i];
+                let line = match std::str::from_utf8(raw) {
+                    Ok(s) => std::borrow::Cow::Borrowed(s),
+                    Err(_) => String::from_utf8_lossy(raw),
+                };
+                // Cheap pre-filter: almost no line is a notification.
+                if line.contains(NOTE_TAG)
+                    && let Ok(v) = serde_json::from_str::<Value>(&line)
+                {
+                    for (id, note) in task_notes(&v) {
+                        self.by_task.insert(id, note);
+                    }
+                }
+                start = i + 1;
+            }
+        }
+        self.partial = data[start..].to_vec();
+    }
+}
+
+/// The notifications delivered by one transcript entry. Only the entries that
+/// deliver them count (queued, attached or sent as the user prompt); copies
+/// inside request dumps, tool results or the model's own text are ignored.
+pub fn task_notes(v: &Value) -> Vec<(String, TaskNote)> {
+    let text = match v["type"].as_str() {
+        Some("queue-operation") if v["operation"] == "enqueue" => v["content"].as_str(),
+        Some("attachment") if v["attachment"]["type"] == "queued_command" => {
+            v["attachment"]["prompt"].as_str()
+        }
+        Some("user") => v["message"]["content"].as_str(),
+        _ => None,
+    };
+    let Some(text) = text else { return Vec::new() };
+    let at = v["timestamp"].as_str().and_then(parse_timestamp);
+    text.split(NOTE_TAG)
+        .skip(1)
+        .filter_map(|n| {
+            let n = n.split("</task-notification>").next().unwrap_or(n);
+            let id = xml_tag(n, "task-id")?;
+            let status = xml_tag(n, "status")?;
+            Some((
+                id.to_string(),
+                TaskNote {
+                    status: status.to_string(),
+                    at,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn xml_tag<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let rest = &s[s.find(&open)? + open.len()..];
+    let v = rest[..rest.find(&format!("</{tag}>"))?].trim();
+    (!v.is_empty()).then_some(v)
+}
+
+/// Parse an RFC 3339 UTC timestamp as Claude Code writes it ("2026-12-03T16:47:50.380Z").
+pub fn parse_timestamp(s: &str) -> Option<SystemTime> {
+    let s = s.trim();
+    let (date, time) = s.split_once('T')?;
+    let mut d = date.splitn(3, '-').map(|x| x.parse::<i64>().ok());
+    let (y, mo, day) = (d.next()??, d.next()??, d.next()??);
+    let time = time.strip_suffix('Z')?;
+    let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+    let mut t = hms.splitn(3, ':').map(|x| x.parse::<u64>().ok());
+    let (h, mi, sec) = (t.next()??, t.next()??, t.next()??);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&day) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    let millis: u64 = if frac.is_empty() {
+        0
+    } else {
+        let digits: String = frac.chars().take(3).collect();
+        format!("{digits:0<3}").parse().ok()?
+    };
+    // Days since 1970-01-01 (Howard Hinnant's days_from_civil).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = u64::try_from(era * 146_097 + doe - 719_468).ok()?;
+    let secs = days * 86_400 + h * 3600 + mi * 60 + sec;
+    Some(SystemTime::UNIX_EPOCH + Duration::from_millis(secs * 1000 + millis))
+}
+
 /// Read the first part of a session file for its cwd and first prompt.
 pub fn read_head(path: &Path) -> (Option<String>, Option<String>) {
-    let Ok(f) = File::open(path) else { return (None, None) };
+    let Ok(f) = File::open(path) else {
+        return (None, None);
+    };
     let mut buf = Vec::new();
     if f.take(256 * 1024).read_to_end(&mut buf).is_err() {
         return (None, None);
@@ -311,7 +508,9 @@ pub fn read_head(path: &Path) -> (Option<String>, Option<String>) {
     let text = String::from_utf8_lossy(&buf);
     let (mut cwd, mut prompt) = (None, None);
     for line in text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
         if cwd.is_none() {
             cwd = v["cwd"].as_str().map(str::to_string);
         }
@@ -365,7 +564,10 @@ mod tests {
         }
 
         fn append(&self, s: &str) {
-            let mut f = std::fs::OpenOptions::new().append(true).open(&self.0).unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.0)
+                .unwrap();
             f.write_all(s.as_bytes()).unwrap();
         }
 
@@ -406,7 +608,8 @@ mod tests {
     }
 
     fn tool_result(content: Value, is_error: Option<bool>) -> Value {
-        let mut block = json!({"type": "tool_result", "tool_use_id": "toolu_1", "content": content});
+        let mut block =
+            json!({"type": "tool_result", "tool_use_id": "toolu_1", "content": content});
         if let Some(e) = is_error {
             block["is_error"] = json!(e);
         }
@@ -478,11 +681,13 @@ mod tests {
     #[test]
     fn user_array_text_blocks_are_cleaned() {
         let f = TempFile::new();
-        f.append_lines(&[json!({"type": "user", "message": {"role": "user", "content": [
-            {"type": "text", "text": "<command-name>/clear</command-name>"},
-            {"type": "text", "text": "[Request interrupted by user]"},
-            {"type": "text", "text": "  real prompt  "}
-        ]}})]);
+        f.append_lines(&[
+            json!({"type": "user", "message": {"role": "user", "content": [
+                {"type": "text", "text": "<command-name>/clear</command-name>"},
+                {"type": "text", "text": "[Request interrupted by user]"},
+                {"type": "text", "text": "  real prompt  "}
+            ]}}),
+        ]);
         let mut t = Transcript::new(f.0.clone());
         t.refresh();
         assert_eq!(t.items.len(), 1);
@@ -493,7 +698,12 @@ mod tests {
     fn synthetic_model_is_ignored() {
         let f = TempFile::new();
         f.append_lines(&[
-            assistant("a", Some("end_turn"), json!([{"type": "text", "text": "hi"}]), 1),
+            assistant(
+                "a",
+                Some("end_turn"),
+                json!([{"type": "text", "text": "hi"}]),
+                1,
+            ),
             json!({"type": "assistant", "message": {"id": "b", "model": "<synthetic>",
                 "content": [{"type": "text", "text": "limit"}]}}),
         ]);
@@ -560,7 +770,12 @@ mod tests {
         let f = TempFile::new();
         f.append_lines(&[
             user_str("first one"),
-            assistant("m1", Some("end_turn"), json!([{"type": "text", "text": "a"}]), 10),
+            assistant(
+                "m1",
+                Some("end_turn"),
+                json!([{"type": "text", "text": "a"}]),
+                10,
+            ),
         ]);
         let mut t = Transcript::new(f.0.clone());
         t.refresh();
@@ -575,7 +790,10 @@ mod tests {
         assert!(matches!(&t.items[0], Item::Prompt(p) if p == "new"));
         assert_eq!(t.output_tokens(), 0);
         assert!(t.model.is_none());
-        assert!(t.generation > gen_before, "generation must stay monotonic across a reset");
+        assert!(
+            t.generation > gen_before,
+            "generation must stay monotonic across a reset"
+        );
     }
 
     #[test]
@@ -591,10 +809,25 @@ mod tests {
         let f = TempFile::new();
         // Claude Code writes one line per content block, all sharing the message id.
         f.append_lines(&[
-            assistant("m1", None, json!([{"type": "thinking", "thinking": "hm"}]), 5),
+            assistant(
+                "m1",
+                None,
+                json!([{"type": "thinking", "thinking": "hm"}]),
+                5,
+            ),
             assistant("m1", None, json!([{"type": "text", "text": "x"}]), 5),
-            assistant("m1", Some("tool_use"), json!([{"type": "tool_use", "name": "Read", "input": {}}]), 120),
-            assistant("m2", Some("end_turn"), json!([{"type": "text", "text": "y"}]), 30),
+            assistant(
+                "m1",
+                Some("tool_use"),
+                json!([{"type": "tool_use", "name": "Read", "input": {}}]),
+                120,
+            ),
+            assistant(
+                "m2",
+                Some("end_turn"),
+                json!([{"type": "text", "text": "y"}]),
+                30,
+            ),
         ]);
         let mut t = Transcript::new(f.0.clone());
         t.refresh();
@@ -611,7 +844,12 @@ mod tests {
         f.append_lines(&[
             user_str("go"),
             json!({"type": "ai-title", "aiTitle": "Fixing the build", "sessionId": "s"}),
-            assistant("m", Some("end_turn"), json!([{"type": "text", "text": "done"}]), 1),
+            assistant(
+                "m",
+                Some("end_turn"),
+                json!([{"type": "text", "text": "done"}]),
+                1,
+            ),
             json!({"type": "user", "isMeta": true, "message": {"content": "meta"}}),
             json!({"type": "system", "subtype": "turn_duration"}),
         ]);
@@ -625,20 +863,49 @@ mod tests {
         let cases: Vec<(Vec<Value>, Tail)> = vec![
             (vec![], Tail::Empty),
             (
-                vec![assistant("m", Some("tool_use"), json!([{"type": "tool_use", "name": "Bash", "input": {}}]), 1)],
+                vec![assistant(
+                    "m",
+                    Some("tool_use"),
+                    json!([{"type": "tool_use", "name": "Bash", "input": {}}]),
+                    1,
+                )],
                 Tail::PendingTool,
             ),
             // No stop_reason (streamed line), but contains tool_use.
             (
-                vec![assistant("m", None, json!([{"type": "tool_use", "name": "Bash", "input": {}}]), 1)],
+                vec![assistant(
+                    "m",
+                    None,
+                    json!([{"type": "tool_use", "name": "Bash", "input": {}}]),
+                    1,
+                )],
                 Tail::PendingTool,
             ),
-            (vec![assistant("m", None, json!([{"type": "text", "text": "…"}]), 1)], Tail::Other),
-            (vec![assistant("m", Some("stop_sequence"), json!([]), 0)], Tail::EndTurn),
-            (vec![assistant("m", Some("max_tokens"), json!([]), 0)], Tail::EndTurn),
+            (
+                vec![assistant(
+                    "m",
+                    None,
+                    json!([{"type": "text", "text": "…"}]),
+                    1,
+                )],
+                Tail::Other,
+            ),
+            (
+                vec![assistant("m", Some("stop_sequence"), json!([]), 0)],
+                Tail::EndTurn,
+            ),
+            (
+                vec![assistant("m", Some("max_tokens"), json!([]), 0)],
+                Tail::EndTurn,
+            ),
             (
                 vec![
-                    assistant("m", Some("tool_use"), json!([{"type": "tool_use", "name": "Bash", "input": {}}]), 1),
+                    assistant(
+                        "m",
+                        Some("tool_use"),
+                        json!([{"type": "tool_use", "name": "Bash", "input": {}}]),
+                        1,
+                    ),
                     tool_result(json!("ok"), None),
                 ],
                 Tail::Other,
@@ -652,7 +919,10 @@ mod tests {
             assert_eq!(info.tail, want, "case {i}");
             assert!(info.ai_title.is_none());
         }
-        assert_eq!(read_tail(Path::new("/nonexistent/kg/x.jsonl")).tail, Tail::Empty);
+        assert_eq!(
+            read_tail(Path::new("/nonexistent/kg/x.jsonl")).tail,
+            Tail::Empty
+        );
     }
 
     #[test]
@@ -700,7 +970,10 @@ mod tests {
 
         let empty = TempFile::new();
         assert_eq!(read_head(&empty.0), (None, None));
-        assert_eq!(read_head(Path::new("/nonexistent/kg/y.jsonl")), (None, None));
+        assert_eq!(
+            read_head(Path::new("/nonexistent/kg/y.jsonl")),
+            (None, None)
+        );
     }
 
     #[test]
@@ -715,12 +988,24 @@ mod tests {
         );
         assert_eq!(tool_summary(&json!({"path": "/x", "pattern": "foo"})), "/x");
         assert_eq!(tool_summary(&json!({"query": "q", "prompt": "p"})), "q");
-        assert_eq!(tool_summary(&json!({"subagent_type": "Explore", "prompt": "find"})), "find");
-        assert_eq!(tool_summary(&json!({"subagent_type": "Explore"})), "Explore");
+        assert_eq!(
+            tool_summary(&json!({"subagent_type": "Explore", "prompt": "find"})),
+            "find"
+        );
+        assert_eq!(
+            tool_summary(&json!({"subagent_type": "Explore"})),
+            "Explore"
+        );
         // Only the first line.
-        assert_eq!(tool_summary(&json!({"command": "echo a\necho b"})), "echo a");
+        assert_eq!(
+            tool_summary(&json!({"command": "echo a\necho b"})),
+            "echo a"
+        );
         // Non-string value for a key is skipped.
-        assert_eq!(tool_summary(&json!({"description": 5, "url": "https://x"})), "https://x");
+        assert_eq!(
+            tool_summary(&json!({"description": 5, "url": "https://x"})),
+            "https://x"
+        );
         // Fallback: JSON of the input.
         assert_eq!(tool_summary(&json!({"todos": []})), r#"{"todos":[]}"#);
         assert_eq!(tool_summary(&json!(null)), "null");
@@ -741,5 +1026,222 @@ mod tests {
         assert_eq!(truncate("🚀🚀🚀", 2), "🚀…");
         assert_eq!(truncate("日本語テキスト", 4), "日本語…");
         assert_eq!(truncate("ab", 1), "…");
+    }
+
+    /// The synthetic line Claude Code writes when an agent dies on an API error
+    /// (trimmed from a real usage-limit transcript).
+    fn api_error_line() -> Value {
+        json!({"isSidechain": true, "agentId": "a4e9", "type": "assistant",
+            "timestamp": "2026-12-03T16:47:50.369Z",
+            "message": {"id": "03519396", "model": "<synthetic>", "role": "assistant",
+                "stop_reason": "stop_sequence", "stop_sequence": "", "type": "message",
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+                "content": [{"type": "text", "text": "You've hit your 5-hour limit · resets 10pm"}]},
+            "error": "rate_limit", "apiError": "usage_limit_reached", "isApiErrorMessage": true})
+    }
+
+    fn interrupt_line() -> Value {
+        json!({"isSidechain": true, "type": "user", "message": {"role": "user",
+            "content": [{"type": "text", "text": "[Request interrupted by user]"}]}})
+    }
+
+    #[test]
+    fn read_tail_flags_api_error_and_interrupt() {
+        let tool = json!([{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]);
+        let cases: Vec<(Vec<Value>, bool, bool)> = vec![
+            // Normal end: neither.
+            (
+                vec![
+                    user_str("go"),
+                    assistant(
+                        "m",
+                        Some("end_turn"),
+                        json!([{"type": "text", "text": "ok"}]),
+                        1,
+                    ),
+                ],
+                false,
+                false,
+            ),
+            // Died on an API error.
+            (
+                vec![
+                    user_str("go"),
+                    assistant("m", Some("tool_use"), tool.clone(), 1),
+                    tool_result(json!("ok"), None),
+                    api_error_line(),
+                ],
+                true,
+                false,
+            ),
+            // Killed mid-tool.
+            (
+                vec![
+                    user_str("go"),
+                    assistant("m", Some("tool_use"), tool.clone(), 1),
+                    interrupt_line(),
+                ],
+                false,
+                true,
+            ),
+            // Plain-string variant, as for tool-use interrupts.
+            (
+                vec![user_str("[Request interrupted by user for tool use]")],
+                false,
+                true,
+            ),
+            // Resumed after the error / the kill: the flags clear.
+            (
+                vec![api_error_line(), user_str("please continue")],
+                false,
+                false,
+            ),
+            (
+                vec![
+                    interrupt_line(),
+                    user_str("go on"),
+                    assistant("m", Some("tool_use"), tool, 1),
+                ],
+                false,
+                false,
+            ),
+            // An ordinary error tool result is not an API error.
+            (vec![tool_result(json!("boom"), Some(true))], false, false),
+        ];
+        for (i, (lines, api, int)) in cases.into_iter().enumerate() {
+            let f = TempFile::new();
+            f.append_lines(&lines);
+            let info = read_tail(&f.0);
+            assert_eq!((info.api_error, info.interrupted), (api, int), "case {i}");
+        }
+        // isMeta entries after an interrupt do not hide it.
+        let f = TempFile::new();
+        f.append_lines(&[
+            interrupt_line(),
+            json!({"type": "user", "isMeta": true, "message": {"content": "x"}}),
+        ]);
+        assert!(read_tail(&f.0).interrupted);
+    }
+
+    fn notification(id: &str, status: &str, summary: &str) -> String {
+        format!(
+            "<task-notification>\n<task-id>{id}</task-id>\n<tool-use-id>toolu_01</tool-use-id>\n\
+             <output-file>/tmp/x/tasks/{id}.output</output-file>\n<status>{status}</status>\n\
+             <summary>{summary}</summary>\n</task-notification>"
+        )
+    }
+
+    #[test]
+    fn task_notes_from_delivering_entries_only() {
+        let failed = notification(
+            "a4e939c2b051f7978",
+            "failed",
+            "Agent \"UI\" failed: Agent terminated early due to an API error",
+        );
+        let enqueue = json!({"type": "queue-operation", "operation": "enqueue",
+            "timestamp": "2026-12-03T16:47:50.380Z", "sessionId": "s", "content": failed});
+        let notes = task_notes(&enqueue);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].0, "a4e939c2b051f7978");
+        assert_eq!(notes[0].1.status, "failed");
+        assert_eq!(notes[0].1.at, parse_timestamp("2026-12-03T16:47:50.380Z"));
+        assert!(notes[0].1.at.is_some());
+
+        let killed = notification("a5a0", "killed", "Agent \"X\" was stopped by Claude");
+        let attach = json!({"type": "attachment", "timestamp": "2026-12-07T18:15:33.248Z",
+            "attachment": {"type": "queued_command", "prompt": killed, "commandMode": "task-notification"}});
+        assert_eq!(task_notes(&attach)[0].1.status, "killed");
+        let user = json!({"type": "user", "message": {"role": "user", "content": notification("b1", "completed", "done")}});
+        let n = task_notes(&user);
+        assert_eq!(
+            (n[0].0.as_str(), n[0].1.status.as_str(), n[0].1.at),
+            ("b1", "completed", None)
+        );
+
+        // Copies that do not deliver anything are ignored.
+        for v in [
+            json!({"type": "queue-operation", "operation": "remove", "content": notification("c", "failed", "")}),
+            json!({"type": "api-request-blob", "content": notification("c", "failed", "")}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": notification("c", "failed", "")}]}}),
+            json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": notification("c", "failed", "")}]}}),
+            json!({"type": "attachment", "attachment": {"type": "prompt_snapshot", "prompt": notification("c", "failed", "")}}),
+            // Malformed: no status.
+            json!({"type": "user", "message": {"content": "<task-notification><task-id>c</task-id></task-notification>"}}),
+        ] {
+            assert!(task_notes(&v).is_empty(), "{v}");
+        }
+        // Two notifications in one prompt.
+        let two = json!({"type": "user", "message": {"content":
+            format!("{}\n{}", notification("d1", "completed", ""), notification("d2", "killed", ""))}});
+        let n = task_notes(&two);
+        assert_eq!(
+            n.iter()
+                .map(|(i, t)| (i.as_str(), t.status.as_str()))
+                .collect::<Vec<_>>(),
+            [("d1", "completed"), ("d2", "killed")]
+        );
+    }
+
+    #[test]
+    fn task_notes_incremental_latest_wins() {
+        let f = TempFile::new();
+        let enq = |id: &str, st: &str, ts: &str| {
+            json!({"type": "queue-operation", "operation": "enqueue",
+            "timestamp": ts, "content": notification(id, st, "")})
+        };
+        f.append_lines(&[user_str("go"), enq("a1", "failed", "2026-12-03T10:00:00Z")]);
+        let mut n = TaskNotes::default();
+        n.refresh(&f.0);
+        assert_eq!(n.by_task["a1"].status, "failed");
+
+        // Resumed and finished later: the newest note wins. Half a line is not parsed yet.
+        let line = format!("{}\n", enq("a1", "completed", "2026-12-03T11:00:00Z"));
+        let (a, b) = line.split_at(line.len() / 2);
+        f.append(a);
+        n.refresh(&f.0);
+        assert_eq!(n.by_task["a1"].status, "failed");
+        f.append(b);
+        n.refresh(&f.0);
+        assert_eq!(n.by_task["a1"].status, "completed");
+        assert_eq!(n.by_task.len(), 1);
+
+        // Replaced by a shorter file: start over.
+        std::fs::write(
+            &f.0,
+            format!("{}\n", enq("z9", "killed", "2026-12-03T12:00:00Z")),
+        )
+        .unwrap();
+        n.refresh(&f.0);
+        assert!(!n.by_task.contains_key("a1"));
+        assert_eq!(n.by_task["z9"].status, "killed");
+
+        let mut missing = TaskNotes::default();
+        missing.refresh(Path::new("/nonexistent/kg/notes.jsonl"));
+        assert!(missing.by_task.is_empty());
+    }
+
+    #[test]
+    fn timestamps() {
+        let at = |s| {
+            parse_timestamp(s).map(|t| {
+                t.duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis()
+            })
+        };
+        assert_eq!(at("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(at("2000-03-01T00:00:00.5Z"), Some(951_868_800_500));
+        assert_eq!(at("2026-12-03T16:47:50.380Z"), Some(1_796_316_470_380));
+        assert_eq!(at("2024-02-29T23:59:59.999Z"), Some(1_709_251_199_999));
+        for bad in [
+            "",
+            "2026-12-03",
+            "2026-12-03T16:47:50",
+            "2026-13-01T00:00:00Z",
+            "x-1-1T00:00:00Z",
+            "1969-12-31T23:59:59Z",
+        ] {
+            assert_eq!(parse_timestamp(bad), None, "{bad}");
+        }
     }
 }

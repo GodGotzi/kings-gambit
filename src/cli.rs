@@ -1,9 +1,9 @@
 //! Non-interactive subcommands: `kg ls`, `kg tail`, `kg wait`, `kg result`.
 
-use crate::discovery::{ago, short_path, Scanner, Session, State, Sub};
-use crate::transcript::{truncate, Item, Transcript};
-use anyhow::{bail, Result};
-use serde_json::{json, Value};
+use crate::discovery::{Outcome, Scanner, Session, State, Sub, ago, short_path};
+use crate::transcript::{Item, Transcript, truncate};
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
@@ -25,10 +25,16 @@ struct Style {
 
 impl Style {
     fn detect() -> Self {
-        Self { on: std::io::stdout().is_terminal() }
+        Self {
+            on: std::io::stdout().is_terminal(),
+        }
     }
     fn paint(self, code: &str, s: &str) -> String {
-        if self.on { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
+        if self.on {
+            format!("\x1b[{code}m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
     }
     fn dim(self, s: &str) -> String {
         self.paint("2", s)
@@ -38,13 +44,21 @@ impl Style {
     }
     fn state(self, st: State, s: &str) -> String {
         let code = match st {
-            State::Working => "32",     // working: green
-            State::Waiting => "1;33",   // needs input: gold
-            State::YourTurn => "36",    // idle: cyan
-            State::Done => "90",        // done: dim gray
-            State::Quiet => "2",        // inactive: dim
+            State::Working => "32",   // working: green
+            State::Waiting => "1;33", // needs input: gold
+            State::YourTurn => "36",  // idle: cyan
+            State::Done => "90",      // done: dim gray
+            State::Quiet => "2",      // inactive: dim
         };
         self.paint(code, s)
+    }
+    /// " ✗ failed" / " ✗ killed" after a subagent's state, else nothing.
+    fn outcome(self, o: Outcome) -> String {
+        if o.is_failure() {
+            format!(" {}", self.paint("31", &format!("✗ {}", o.label())))
+        } else {
+            String::new()
+        }
     }
 }
 
@@ -62,7 +76,10 @@ fn quiet_pipe<T: Default>(r: Result<T>) -> Result<T> {
 }
 
 fn secs_ago(t: SystemTime) -> u64 {
-    SystemTime::now().duration_since(t).unwrap_or_default().as_secs()
+    SystemTime::now()
+        .duration_since(t)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn short_id(id: &str, n: usize) -> &str {
@@ -90,7 +107,9 @@ fn self_session_id(env: Option<String>, sessions: &[Session], cwd: &str) -> Opti
 }
 
 fn current_dir_string() -> String {
-    std::env::current_dir().map(|d| d.to_string_lossy().to_string()).unwrap_or_default()
+    std::env::current_dir()
+        .map(|d| d.to_string_lossy().to_string())
+        .unwrap_or_default()
 }
 
 /// Scan the resolution window; the env self id is always included.
@@ -113,6 +132,8 @@ struct Target {
     session_id: String,
     path: PathBuf,
     state: State,
+    /// Subagents only; sessions are always `Unknown`.
+    outcome: Outcome,
     /// Session title or subagent description.
     label: String,
     /// One-line description used in ambiguity errors.
@@ -129,6 +150,7 @@ impl Target {
             session_id: s.id.clone(),
             path: s.path.clone(),
             state: s.state,
+            outcome: Outcome::Unknown,
             label: s.title.clone(),
             line: format!("session {}  {}", s.id, s.title),
             header: format!("Session {}  {}  {}", s.id, s.title, short_path(&s.cwd)),
@@ -136,13 +158,18 @@ impl Target {
     }
 
     fn of_sub(s: &Session, sub: &Sub) -> Self {
-        let desc = if sub.description.is_empty() { "(no description)" } else { &sub.description };
+        let desc = if sub.description.is_empty() {
+            "(no description)"
+        } else {
+            &sub.description
+        };
         Target {
             kind: Kind::Subagent,
             id: sub.id.clone(),
             session_id: s.id.clone(),
             path: sub.path.clone(),
             state: sub.state,
+            outcome: sub.outcome,
             label: desc.to_string(),
             line: format!("subagent {}  {} · {}", sub.id, sub.agent_type, desc),
             header: format!(
@@ -183,12 +210,18 @@ fn pick(mut matches: Vec<Target>, q: &str, original: &str, what: &str) -> Result
                 return Ok(matches.swap_remove(i));
             }
             const SHOW: usize = 15;
-            let mut list: Vec<String> =
-                matches.iter().take(SHOW).map(|t| format!("  {}", t.line)).collect();
+            let mut list: Vec<String> = matches
+                .iter()
+                .take(SHOW)
+                .map(|t| format!("  {}", t.line))
+                .collect();
             if n > SHOW {
                 list.push(format!("  … and {} more", n - SHOW));
             }
-            bail!("'{original}' is ambiguous ({n} matches); use a longer prefix:\n{}", list.join("\n"))
+            bail!(
+                "'{original}' is ambiguous ({n} matches); use a longer prefix:\n{}",
+                list.join("\n")
+            )
         }
     }
 }
@@ -203,7 +236,9 @@ fn resolve_in(sessions: &[Session], id: &str, sessions_only: bool) -> Result<Tar
     }
     if q == "self" {
         let Some(own) = self_session_id(env_self_id(), sessions, &current_dir_string()) else {
-            bail!("cannot tell which session is 'self': $CLAUDE_CODE_SESSION_ID and $KG_SESSION are unset and no session ran in this directory");
+            bail!(
+                "cannot tell which session is 'self': $CLAUDE_CODE_SESSION_ID and $KG_SESSION are unset and no session ran in this directory"
+            );
         };
         return match sessions.iter().find(|s| s.id == own) {
             Some(s) => Ok(Target::of_session(s)),
@@ -216,10 +251,24 @@ fn resolve_in(sessions: &[Session], id: &str, sessions_only: bool) -> Result<Tar
             matches.push(Target::of_session(s));
         }
         if !sessions_only {
-            matches.extend(s.subs.iter().filter(|sub| sub.id.starts_with(q)).map(|sub| Target::of_sub(s, sub)));
+            matches.extend(
+                s.subs
+                    .iter()
+                    .filter(|sub| sub.id.starts_with(q))
+                    .map(|sub| Target::of_sub(s, sub)),
+            );
         }
     }
-    pick(matches, q, id, if sessions_only { "session" } else { "session or subagent" })
+    pick(
+        matches,
+        q,
+        id,
+        if sessions_only {
+            "session"
+        } else {
+            "session or subagent"
+        },
+    )
 }
 
 fn resolve(id: &str) -> Result<Target> {
@@ -229,18 +278,44 @@ fn resolve(id: &str) -> Result<Target> {
 
 // ---------------------------------------------------------------- ls
 
-/// Parse a `--state` value (clap value parser).
-pub fn parse_state(s: &str) -> std::result::Result<State, String> {
-    match s.trim().to_ascii_lowercase().replace(['_', ' '], "-").as_str() {
-        "working" => Ok(State::Working),
-        "needs-input" | "waiting" => Ok(State::Waiting),
-        "idle" => Ok(State::YourTurn),
-        "done" => Ok(State::Done),
-        "inactive" | "quiet" => Ok(State::Quiet),
-        other => Err(format!(
-            "unknown state '{other}' (expected working, needs-input, idle, done or inactive)"
-        )),
+/// A `kg ls --state` value: a state, or `failed` (subagents that are done but
+/// failed or were killed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateFilter {
+    Is(State),
+    Failed,
+}
+
+impl StateFilter {
+    fn matches(self, state: State, outcome: Outcome) -> bool {
+        match self {
+            StateFilter::Is(s) => s == state,
+            StateFilter::Failed => state == State::Done && outcome.is_failure(),
+        }
     }
+}
+
+/// Parse a `--state` value (clap value parser).
+pub fn parse_state(s: &str) -> std::result::Result<StateFilter, String> {
+    let st = match s
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['_', ' '], "-")
+        .as_str()
+    {
+        "working" => State::Working,
+        "needs-input" | "waiting" => State::Waiting,
+        "idle" => State::YourTurn,
+        "done" => State::Done,
+        "inactive" | "quiet" => State::Quiet,
+        "failed" | "killed" => return Ok(StateFilter::Failed),
+        other => {
+            return Err(format!(
+                "unknown state '{other}' (expected working, needs-input, idle, done, inactive or failed)"
+            ));
+        }
+    };
+    Ok(StateFilter::Is(st))
 }
 
 /// `kg ls` options beyond the history window.
@@ -248,7 +323,7 @@ pub fn parse_state(s: &str) -> std::result::Result<State, String> {
 pub struct LsOpts {
     pub json: bool,
     pub flat: bool,
-    pub states: Vec<State>,
+    pub states: Vec<StateFilter>,
     pub session: Option<String>,
     pub needle: Option<String>,
 }
@@ -256,21 +331,25 @@ pub struct LsOpts {
 /// `--state` / `--match` filtering.
 #[derive(Default)]
 struct Filter {
-    states: Vec<State>,
+    states: Vec<StateFilter>,
     /// Lowercased.
     needle: Option<String>,
 }
 
 impl Filter {
-    fn new(states: &[State], needle: Option<&str>) -> Self {
+    fn new(states: &[StateFilter], needle: Option<&str>) -> Self {
         Filter {
             states: states.to_vec(),
-            needle: needle.map(str::trim).filter(|n| !n.is_empty()).map(str::to_lowercase),
+            needle: needle
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_lowercase),
         }
     }
 
-    fn state_ok(&self, s: State) -> bool {
-        self.states.is_empty() || self.states.contains(&s)
+    /// Sessions have no outcome, so `failed` never matches one.
+    fn state_ok(&self, s: State, o: Outcome) -> bool {
+        self.states.is_empty() || self.states.iter().any(|f| f.matches(s, o))
     }
 
     fn text_ok(&self, hay: &[&str]) -> bool {
@@ -288,10 +367,11 @@ impl Filter {
             .filter_map(|mut s| {
                 let title_hit = self.text_ok(&[&s.title]);
                 s.subs.retain(|sub| {
-                    self.state_ok(sub.state)
+                    self.state_ok(sub.state, sub.outcome)
                         && (title_hit || self.text_ok(&[&sub.description, &sub.agent_type]))
                 });
-                (self.state_ok(s.state) && title_hit || !s.subs.is_empty()).then_some(s)
+                (self.state_ok(s.state, Outcome::Unknown) && title_hit || !s.subs.is_empty())
+                    .then_some(s)
             })
             .collect()
     }
@@ -315,15 +395,27 @@ fn ls_inner(window: Duration, opts: &LsOpts) -> Result<()> {
     let sessions = Filter::new(&opts.states, opts.needle.as_deref()).apply(sessions);
     let mut out = std::io::stdout().lock();
     if opts.json {
-        let arr = if opts.flat { flat_json(&sessions) } else { sessions.iter().map(session_json).collect() };
+        let arr = if opts.flat {
+            flat_json(&sessions)
+        } else {
+            sessions.iter().map(session_json).collect()
+        };
         writeln!(out, "{}", serde_json::to_string_pretty(&Value::Array(arr))?)?;
         return Ok(());
     }
     let st = Style::detect();
-    let empty = if opts.flat { sessions.iter().all(|s| s.subs.is_empty()) } else { sessions.is_empty() };
+    let empty = if opts.flat {
+        sessions.iter().all(|s| s.subs.is_empty())
+    } else {
+        sessions.is_empty()
+    };
     if empty {
         let what = if opts.flat { "subagents" } else { "sessions" };
-        let hint = if filtered || opts.session.is_some() { "match the filters" } else { "in the window (try --hours)" };
+        let hint = if filtered || opts.session.is_some() {
+            "match the filters"
+        } else {
+            "in the window (try --hours)"
+        };
         writeln!(out, "{}", st.dim(&format!("no {what} {hint}")))?;
         return Ok(());
     }
@@ -332,13 +424,14 @@ fn ls_inner(window: Duration, opts: &LsOpts) -> Result<()> {
             for sub in &s.subs {
                 writeln!(
                     out,
-                    "{} {}  {}  {}{}  {}  {}",
+                    "{} {}  {}  {}{}  {}{}  {}",
                     st.state(sub.state, "●"),
                     st.bold(short_id(&sub.id, 10)),
                     st.dim(short_id(&s.id, 8)),
                     st.dim(&sub.agent_type),
                     desc_suffix(sub),
                     st.state(sub.state, sub.state.label()),
+                    st.outcome(sub.outcome),
                     st.dim(&ago(sub.mtime)),
                 )?;
             }
@@ -355,16 +448,21 @@ fn ls_inner(window: Duration, opts: &LsOpts) -> Result<()> {
             st.dim(&ago(s.mtime)),
         )?;
         for (i, sub) in s.subs.iter().enumerate() {
-            let branch = if i + 1 == s.subs.len() { "└─" } else { "├─" };
+            let branch = if i + 1 == s.subs.len() {
+                "└─"
+            } else {
+                "├─"
+            };
             writeln!(
                 out,
-                "  {} {} {}  {}{}  {}  {}",
+                "  {} {} {}  {}{}  {}{}  {}",
                 st.dim(branch),
                 st.state(sub.state, "●"),
                 short_id(&sub.id, 10),
                 st.dim(&sub.agent_type),
                 desc_suffix(sub),
                 st.state(sub.state, sub.state.label()),
+                st.outcome(sub.outcome),
                 st.dim(&ago(sub.mtime)),
             )?;
         }
@@ -400,6 +498,7 @@ fn sub_json(s: &Sub) -> Value {
         "model": s.model,
         "depth": s.depth,
         "state": s.state.label(),
+        "outcome": s.outcome.label(),
         "last_active_secs_ago": secs_ago(s.mtime),
         "transcript": s.path.to_string_lossy(),
     })
@@ -421,13 +520,40 @@ fn flat_json(sessions: &[Session]) -> Vec<Value> {
 
 // ---------------------------------------------------------------- wait
 
-/// Block until every target is finished. `Ok(true)`: all finished;
-/// `Ok(false)`: timed out (the still-running ones were printed).
-pub fn wait(ids: &[String], timeout: Option<Duration>, poll: Duration) -> Result<bool> {
+/// How `kg wait` ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WaitEnd {
+    /// Everything finished and no subagent failed or was killed.
+    #[default]
+    AllOk,
+    /// Everything finished, but at least one subagent failed or was killed.
+    Failures,
+    /// Timed out (the still-running ones were printed).
+    TimedOut,
+}
+
+impl WaitEnd {
+    /// 0 all ok, 2 timeout, 3 finished with failures (1 is any error, e.g. not found).
+    pub fn exit_code(self) -> i32 {
+        match self {
+            WaitEnd::AllOk => 0,
+            WaitEnd::TimedOut => 2,
+            WaitEnd::Failures => 3,
+        }
+    }
+}
+
+/// Block until every target is finished.
+pub fn wait(ids: &[String], timeout: Option<Duration>, poll: Duration) -> Result<WaitEnd> {
     quiet_pipe(wait_inner(ids, timeout, poll))
 }
 
-fn wait_inner(ids: &[String], timeout: Option<Duration>, poll: Duration) -> Result<bool> {
+/// The word `kg wait` prints for a finished target.
+fn finish_word(o: Outcome) -> &'static str {
+    if o.is_failure() { o.label() } else { "done" }
+}
+
+fn wait_inner(ids: &[String], timeout: Option<Duration>, poll: Duration) -> Result<WaitEnd> {
     if ids.is_empty() {
         bail!("give at least one session or subagent id");
     }
@@ -446,6 +572,7 @@ fn wait_inner(ids: &[String], timeout: Option<Duration>, poll: Duration) -> Resu
     }
     let parents: Vec<String> = pending.iter().map(|t| t.session_id.clone()).collect();
     let mut first = true;
+    let mut failures = false;
     loop {
         if !first {
             // Only the parents of the targets are re-read (Duration::ZERO window).
@@ -457,6 +584,7 @@ fn wait_inner(ids: &[String], timeout: Option<Duration>, poll: Duration) -> Resu
                         Kind::Subagent => {
                             if let Some(sub) = s.subs.iter().find(|x| x.id == t.id) {
                                 t.state = sub.state;
+                                t.outcome = sub.outcome;
                             }
                         }
                     }
@@ -469,20 +597,37 @@ fn wait_inner(ids: &[String], timeout: Option<Duration>, poll: Duration) -> Resu
         while i < pending.len() {
             if pending[i].finished() {
                 let t = pending.remove(i);
-                writeln!(out, "done  {}  {}", t.short(), t.label)?;
+                failures |= t.outcome.is_failure();
+                writeln!(
+                    out,
+                    "{}  {}  {}",
+                    finish_word(t.outcome),
+                    t.short(),
+                    t.label
+                )?;
             } else {
                 i += 1;
             }
         }
         out.flush()?;
         if pending.is_empty() {
-            return Ok(true);
+            return Ok(if failures {
+                WaitEnd::Failures
+            } else {
+                WaitEnd::AllOk
+            });
         }
         if let Some(limit) = timeout
             && start.elapsed() >= limit
         {
             for t in &pending {
-                writeln!(out, "running  {}  {}  {}", t.short(), t.state.label(), t.label)?;
+                writeln!(
+                    out,
+                    "running  {}  {}  {}",
+                    t.short(),
+                    t.state.label(),
+                    t.label
+                )?;
             }
             out.flush()?;
             eprintln!(
@@ -490,7 +635,7 @@ fn wait_inner(ids: &[String], timeout: Option<Duration>, poll: Duration) -> Resu
                 limit.as_secs_f64(),
                 pending.len()
             );
-            return Ok(false);
+            return Ok(WaitEnd::TimedOut);
         }
         drop(out);
         let mut nap = poll;
@@ -511,15 +656,21 @@ fn final_answer(body: &str) -> Option<String> {
         if !line.contains("\"assistant\"") {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
         if v["type"] != "assistant" {
             continue;
         }
-        let Some(blocks) = v["message"]["content"].as_array() else { continue };
+        let Some(blocks) = v["message"]["content"].as_array() else {
+            continue;
+        };
         for b in blocks {
             let text = match b["type"].as_str() {
                 Some("text") => b["text"].as_str(),
-                Some("tool_use") if b["name"] == "SubagentHandback" => b["input"]["message"].as_str(),
+                Some("tool_use") if b["name"] == "SubagentHandback" => {
+                    b["input"]["message"].as_str()
+                }
                 _ => None,
             };
             if let Some(t) = text.map(str::trim).filter(|t| !t.is_empty()) {
@@ -538,6 +689,13 @@ fn result_inner(id: &str, json: bool) -> Result<()> {
     let t = resolve(id)?;
     let body = std::fs::read(&t.path)?;
     let Some(text) = final_answer(&String::from_utf8_lossy(&body)) else {
+        if t.outcome.is_failure() {
+            bail!(
+                "{} {} before writing any assistant text",
+                t.id,
+                t.outcome.label()
+            );
+        }
         bail!("{} has no assistant text yet ({})", t.id, t.state.label());
     };
     let done = t.finished();
@@ -548,6 +706,7 @@ fn result_inner(id: &str, json: bool) -> Result<()> {
             "kind": if t.kind == Kind::Session { "session" } else { "subagent" },
             "session_id": t.session_id,
             "state": t.state.label(),
+            "outcome": t.outcome.label(),
             "finished": done,
             "text": text,
         });
@@ -555,7 +714,17 @@ fn result_inner(id: &str, json: bool) -> Result<()> {
     } else {
         writeln!(out, "{text}")?;
         if !done {
-            eprintln!("kg result: {} is still {}; this may not be its final answer", t.id, t.state.label());
+            eprintln!(
+                "kg result: {} is still {}; this may not be its final answer",
+                t.id,
+                t.state.label()
+            );
+        } else if t.outcome.is_failure() {
+            eprintln!(
+                "kg result: {} {}; this is its last text, not a finished answer",
+                t.id,
+                t.outcome.label()
+            );
         }
     }
     Ok(())
@@ -583,7 +752,11 @@ fn tail_inner(id: &str, follow: bool, items: usize, full: bool, json: bool) -> R
     t.refresh();
 
     let mut out = std::io::stdout().lock();
-    let start = if items == 0 { 0 } else { t.items.len().saturating_sub(items) };
+    let start = if items == 0 {
+        0
+    } else {
+        t.items.len().saturating_sub(items)
+    };
     if !json {
         let model = t.model.as_deref().unwrap_or("?");
         writeln!(out, "{}", st.bold(&target.header))?;
@@ -664,14 +837,24 @@ fn print_item(out: &mut impl Write, st: Style, it: &Item, full: bool) -> Result<
     match it {
         Item::Prompt(p) => {
             let mut lines = p.lines();
-            writeln!(out, "{} {}", st.paint("1;36", "❯"), st.bold(lines.next().unwrap_or("")))?;
+            writeln!(
+                out,
+                "{} {}",
+                st.paint("1;36", "❯"),
+                st.bold(lines.next().unwrap_or(""))
+            )?;
             for l in lines {
                 writeln!(out, "  {}", st.bold(l))?;
             }
         }
         Item::Text(t) => {
             let mut lines = t.lines();
-            writeln!(out, "{} {}", st.paint("37", "●"), lines.next().unwrap_or(""))?;
+            writeln!(
+                out,
+                "{} {}",
+                st.paint("37", "●"),
+                lines.next().unwrap_or("")
+            )?;
             for l in lines {
                 writeln!(out, "  {l}")?;
             }
@@ -687,7 +870,13 @@ fn print_item(out: &mut impl Write, st: Style, it: &Item, full: bool) -> Result<
             }
         }
         Item::Tool { name, summary } => {
-            writeln!(out, "{} {}({})", st.paint("35", "⏺"), st.bold(name), summary)?;
+            writeln!(
+                out,
+                "{} {}({})",
+                st.paint("35", "⏺"),
+                st.bold(name),
+                summary
+            )?;
         }
         Item::Result { text, is_error } => {
             let (lines, more) = clip(text, full);
@@ -696,7 +885,11 @@ fn print_item(out: &mut impl Write, st: Style, it: &Item, full: bool) -> Result<
             }
             for (i, l) in lines.iter().enumerate() {
                 let lead = if i == 0 { "  ⎿ " } else { "    " };
-                let body = if *is_error { st.paint("31", l) } else { st.dim(l) };
+                let body = if *is_error {
+                    st.paint("31", l)
+                } else {
+                    st.dim(l)
+                };
                 writeln!(out, "{}{body}", st.dim(lead))?;
             }
             if more > 0 {
@@ -714,7 +907,11 @@ fn clip(s: &str, full: bool) -> (Vec<String>, usize) {
         return (all.into_iter().map(str::to_string).collect(), 0);
     }
     let hidden = all.len().saturating_sub(MAX_LINES);
-    let shown = all.into_iter().take(MAX_LINES).map(|l| truncate(l, 240)).collect();
+    let shown = all
+        .into_iter()
+        .take(MAX_LINES)
+        .map(|l| truncate(l, 240))
+        .collect();
     (shown, hidden)
 }
 
@@ -733,6 +930,11 @@ mod tests {
             mtime: SystemTime::now(),
             state,
             activity: None,
+            outcome: if state == State::Done {
+                Outcome::Ok
+            } else {
+                Outcome::Unknown
+            },
         }
     }
 
@@ -756,11 +958,27 @@ mod tests {
                 "/p/one",
                 State::Working,
                 vec![
-                    sub("a1b2c3d4e5f6", "Explore", "find where tokens are verified", State::Done),
-                    sub("a1b2ffff0000", "general-purpose", "write tests", State::Working),
+                    sub(
+                        "a1b2c3d4e5f6",
+                        "Explore",
+                        "find where tokens are verified",
+                        State::Done,
+                    ),
+                    sub(
+                        "a1b2ffff0000",
+                        "general-purpose",
+                        "write tests",
+                        State::Working,
+                    ),
                 ],
             ),
-            session("aaaa2222-0000-0000-0000-000000000000", "Fix docs", "/p/two", State::YourTurn, vec![]),
+            session(
+                "aaaa2222-0000-0000-0000-000000000000",
+                "Fix docs",
+                "/p/two",
+                State::YourTurn,
+                vec![],
+            ),
             session(
                 "bbbb0000-0000-0000-0000-000000000000",
                 "Benchmark",
@@ -774,24 +992,99 @@ mod tests {
     fn ids(sessions: &[Session]) -> Vec<(String, Vec<String>)> {
         sessions
             .iter()
-            .map(|s| (s.id[..4].to_string(), s.subs.iter().map(|x| x.id.clone()).collect()))
+            .map(|s| {
+                (
+                    s.id[..4].to_string(),
+                    s.subs.iter().map(|x| x.id.clone()).collect(),
+                )
+            })
             .collect()
     }
 
+    use StateFilter::Is;
+
     #[test]
     fn parse_state_names() {
-        assert_eq!(parse_state("working"), Ok(State::Working));
-        assert_eq!(parse_state("needs-input"), Ok(State::Waiting));
-        assert_eq!(parse_state("needs input"), Ok(State::Waiting));
-        assert_eq!(parse_state("Needs_Input"), Ok(State::Waiting));
-        assert_eq!(parse_state("idle"), Ok(State::YourTurn));
-        assert_eq!(parse_state(" DONE "), Ok(State::Done));
-        assert_eq!(parse_state("inactive"), Ok(State::Quiet));
-        assert!(parse_state("finished").unwrap_err().contains("unknown state"));
+        assert_eq!(parse_state("working"), Ok(Is(State::Working)));
+        assert_eq!(parse_state("needs-input"), Ok(Is(State::Waiting)));
+        assert_eq!(parse_state("needs input"), Ok(Is(State::Waiting)));
+        assert_eq!(parse_state("Needs_Input"), Ok(Is(State::Waiting)));
+        assert_eq!(parse_state("idle"), Ok(Is(State::YourTurn)));
+        assert_eq!(parse_state(" DONE "), Ok(Is(State::Done)));
+        assert_eq!(parse_state("inactive"), Ok(Is(State::Quiet)));
+        assert_eq!(parse_state("failed"), Ok(StateFilter::Failed));
+        assert_eq!(parse_state("Killed"), Ok(StateFilter::Failed));
+        let e = parse_state("finished").unwrap_err();
+        assert!(e.contains("unknown state") && e.contains("failed"), "{e}");
         // Every label round-trips.
-        for s in [State::Working, State::Waiting, State::YourTurn, State::Done, State::Quiet] {
-            assert_eq!(parse_state(s.label()), Ok(s));
+        for s in [
+            State::Working,
+            State::Waiting,
+            State::YourTurn,
+            State::Done,
+            State::Quiet,
+        ] {
+            assert_eq!(parse_state(s.label()), Ok(Is(s)));
         }
+    }
+
+    #[test]
+    fn failed_filter_keeps_failed_and_killed_subagents_only() {
+        let mut f = fixture();
+        f[0].subs[0].outcome = Outcome::Failed;
+        f[0].subs
+            .push(sub("dd00", "Explore", "killed one", State::Done));
+        f[0].subs[2].outcome = Outcome::Killed;
+        f[2].subs.push(sub("ee00", "Plan", "fine", State::Done));
+        // Unknown outcome while not done never counts as failed.
+        f[2].subs[0].outcome = Outcome::Failed;
+        let m = Filter::new(&[StateFilter::Failed], None).apply(f.clone());
+        assert_eq!(
+            ids(&m),
+            vec![("aaaa".into(), vec!["a1b2c3d4e5f6".into(), "dd00".into()])]
+        );
+        // Combined with a state: union.
+        let m = Filter::new(&[StateFilter::Failed, Is(State::Working)], None).apply(f);
+        assert_eq!(
+            ids(&m),
+            vec![(
+                "aaaa".into(),
+                vec!["a1b2c3d4e5f6".into(), "a1b2ffff0000".into(), "dd00".into()]
+            )]
+        );
+    }
+
+    #[test]
+    fn outcome_in_json_and_text() {
+        let mut s = sub("a1", "Explore", "x", State::Done);
+        assert_eq!(sub_json(&s)["outcome"], "ok");
+        s.outcome = Outcome::Killed;
+        assert_eq!(sub_json(&s)["outcome"], "killed");
+        assert_eq!(
+            sub_json(&sub("a2", "Explore", "x", State::Working))["outcome"],
+            "unknown"
+        );
+        let plain = Style { on: false };
+        assert_eq!(plain.outcome(Outcome::Failed), " ✗ failed");
+        assert_eq!(plain.outcome(Outcome::Killed), " ✗ killed");
+        assert_eq!(plain.outcome(Outcome::Ok), "");
+        assert_eq!(plain.outcome(Outcome::Unknown), "");
+    }
+
+    #[test]
+    fn wait_words_and_exit_codes() {
+        assert_eq!(finish_word(Outcome::Ok), "done");
+        assert_eq!(finish_word(Outcome::Unknown), "done");
+        assert_eq!(finish_word(Outcome::Failed), "failed");
+        assert_eq!(finish_word(Outcome::Killed), "killed");
+        assert_eq!(WaitEnd::AllOk.exit_code(), 0);
+        assert_eq!(WaitEnd::TimedOut.exit_code(), 2);
+        assert_eq!(WaitEnd::Failures.exit_code(), 3);
+        assert_eq!(WaitEnd::default(), WaitEnd::AllOk);
+        // Targets carry the outcome; sessions never fail.
+        let f = fixture();
+        assert_eq!(Target::of_sub(&f[0], &f[0].subs[0]).outcome, Outcome::Ok);
+        assert_eq!(Target::of_session(&f[0]).outcome, Outcome::Unknown);
     }
 
     #[test]
@@ -799,18 +1092,28 @@ mod tests {
         let all = Filter::new(&[], None).apply(fixture());
         assert_eq!(ids(&all), ids(&fixture()));
         // A blank --match is no filter.
-        assert_eq!(ids(&Filter::new(&[], Some("  ")).apply(fixture())), ids(&fixture()));
+        assert_eq!(
+            ids(&Filter::new(&[], Some("  ")).apply(fixture())),
+            ids(&fixture())
+        );
     }
 
     #[test]
     fn state_filter() {
-        let done = Filter::new(&[State::Done], None).apply(fixture());
-        assert_eq!(ids(&done), vec![("aaaa".into(), vec!["a1b2c3d4e5f6".into()])]);
+        let done = Filter::new(&[Is(State::Done)], None).apply(fixture());
+        assert_eq!(
+            ids(&done),
+            vec![("aaaa".into(), vec!["a1b2c3d4e5f6".into()])]
+        );
 
-        let idle_or_waiting = Filter::new(&[State::YourTurn, State::Waiting], None).apply(fixture());
+        let idle_or_waiting =
+            Filter::new(&[Is(State::YourTurn), Is(State::Waiting)], None).apply(fixture());
         assert_eq!(
             ids(&idle_or_waiting),
-            vec![("aaaa".into(), vec![]), ("bbbb".into(), vec!["cc00".into()])]
+            vec![
+                ("aaaa".into(), vec![]),
+                ("bbbb".into(), vec!["cc00".into()])
+            ]
         );
         assert_eq!(idle_or_waiting[0].title, "Fix docs");
     }
@@ -828,9 +1131,13 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].subs.len(), 2);
         // ...but --state still applies to them.
-        let m = Filter::new(&[State::Working], Some("auth")).apply(fixture());
+        let m = Filter::new(&[Is(State::Working)], Some("auth")).apply(fixture());
         assert_eq!(ids(&m), vec![("aaaa".into(), vec!["a1b2ffff0000".into()])]);
-        assert!(Filter::new(&[], Some("nothing like this")).apply(fixture()).is_empty());
+        assert!(
+            Filter::new(&[], Some("nothing like this"))
+                .apply(fixture())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -841,7 +1148,12 @@ mod tests {
         assert_eq!(v[0]["session_id"], "aaaa1111-0000-0000-0000-000000000000");
         assert_eq!(v[2]["session_id"], "bbbb0000-0000-0000-0000-000000000000");
         assert_eq!(v[2]["state"], "needs input");
-        let mut keys: Vec<&str> = v[0].as_object().unwrap().keys().map(String::as_str).collect();
+        let mut keys: Vec<&str> = v[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         keys.sort_unstable();
         assert_eq!(
             keys,
@@ -852,6 +1164,7 @@ mod tests {
                 "id",
                 "last_active_secs_ago",
                 "model",
+                "outcome",
                 "session_id",
                 "state",
                 "transcript"
@@ -878,7 +1191,12 @@ mod tests {
         // Ambiguous between two sessions; sessions_only ignores subagents.
         assert!(resolve_in(&s, "aaaa", true).is_err());
         assert!(resolve_in(&s, "a1b2c3", true).is_err());
-        assert!(resolve_in(&s, "zzz", false).unwrap_err().to_string().contains("no session or subagent"));
+        assert!(
+            resolve_in(&s, "zzz", false)
+                .unwrap_err()
+                .to_string()
+                .contains("no session or subagent")
+        );
         assert!(resolve_in(&s, " ", false).is_err());
         // Exact id wins over a longer id sharing the prefix.
         let mut s2 = fixture();
@@ -889,10 +1207,19 @@ mod tests {
     #[test]
     fn self_resolution() {
         let s = fixture();
-        assert_eq!(self_session_id(Some("x".into()), &s, "/p/one").as_deref(), Some("x"));
+        assert_eq!(
+            self_session_id(Some("x".into()), &s, "/p/one").as_deref(),
+            Some("x")
+        );
         // Newest (first) session in the cwd.
-        assert_eq!(self_session_id(None, &s, "/p/one").as_deref(), Some(s[0].id.as_str()));
-        assert_eq!(self_session_id(None, &s, "/p/two").as_deref(), Some(s[1].id.as_str()));
+        assert_eq!(
+            self_session_id(None, &s, "/p/one").as_deref(),
+            Some(s[0].id.as_str())
+        );
+        assert_eq!(
+            self_session_id(None, &s, "/p/two").as_deref(),
+            Some(s[1].id.as_str())
+        );
         assert_eq!(self_session_id(None, &s, "/elsewhere"), None);
     }
 
@@ -909,7 +1236,9 @@ mod tests {
 
     #[test]
     fn final_answer_picks_last_text_or_handback() {
-        let a = |content: Value| json!({"type": "assistant", "message": {"content": content}}).to_string();
+        let a = |content: Value| {
+            json!({"type": "assistant", "message": {"content": content}}).to_string()
+        };
         let body = [
             json!({"type": "user", "message": {"content": "do it"}}).to_string(),
             a(json!([{"type": "text", "text": "first"}])),
@@ -922,24 +1251,47 @@ mod tests {
 
         let hb = format!(
             "{body}\n{}",
-            a(json!([{"type": "tool_use", "name": "SubagentHandback", "input": {"message": "report"}}]))
+            a(
+                json!([{"type": "tool_use", "name": "SubagentHandback", "input": {"message": "report"}}])
+            )
         );
         assert_eq!(final_answer(&hb).as_deref(), Some("report"));
 
-        assert_eq!(final_answer(&a(json!([{"type": "thinking", "thinking": "hm"}]))), None);
+        assert_eq!(
+            final_answer(&a(json!([{"type": "thinking", "thinking": "hm"}]))),
+            None
+        );
         assert_eq!(final_answer(""), None);
     }
 
     #[test]
     fn item_json_kinds() {
-        assert_eq!(item_json(&Item::Prompt("p".into()), false), json!({"kind": "prompt", "text": "p"}));
-        assert_eq!(item_json(&Item::Text("t".into()), false), json!({"kind": "text", "text": "t"}));
         assert_eq!(
-            item_json(&Item::Tool { name: "Bash".into(), summary: "ls".into() }, false),
+            item_json(&Item::Prompt("p".into()), false),
+            json!({"kind": "prompt", "text": "p"})
+        );
+        assert_eq!(
+            item_json(&Item::Text("t".into()), false),
+            json!({"kind": "text", "text": "t"})
+        );
+        assert_eq!(
+            item_json(
+                &Item::Tool {
+                    name: "Bash".into(),
+                    summary: "ls".into()
+                },
+                false
+            ),
             json!({"kind": "tool", "name": "Bash", "summary": "ls"})
         );
         let long: String = (0..20).map(|i| format!("l{i}\n")).collect();
-        let r = item_json(&Item::Result { text: long.clone(), is_error: true }, false);
+        let r = item_json(
+            &Item::Result {
+                text: long.clone(),
+                is_error: true,
+            },
+            false,
+        );
         assert_eq!(r["kind"], "result");
         assert_eq!(r["is_error"], true);
         assert_eq!(r["more_lines"], 12);

@@ -137,7 +137,7 @@ kg ls [--json] [--flat]           # list sessions and subagents
       [--state S] [--session ID|self] [--match TEXT]
 kg tail <id> [-f] [-n N] [--full] [--json]
                                   # print a transcript (-f follows)
-kg wait <id>... [--timeout SECS]  # block until agents finish (exit 0 done, 2 timeout)
+kg wait <id>... [--timeout SECS]  # block until agents finish (exit 0 ok, 3 some failed, 2 timeout)
 kg result <id> [--json]           # an agent's final answer
 kg hooks install|uninstall|status # Claude Code hooks: exact states, notifications, forks
 ```

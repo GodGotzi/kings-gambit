@@ -39,9 +39,10 @@ enum Cmd {
         /// Machine-readable JSON (for Claude itself to read).
         #[arg(long)]
         json: bool,
-        /// Only these states: working, needs-input, idle, done, inactive (repeatable or comma list).
+        /// Only these states: working, needs-input, idle, done, inactive, or failed (done subagents
+        /// that failed or were killed); repeatable or comma list.
         #[arg(long, value_name = "STATE", value_delimiter = ',', value_parser = cli::parse_state)]
-        state: Vec<discovery::State>,
+        state: Vec<cli::StateFilter>,
         /// Only this session (id prefix, or `self`) and its subagents; searches the last 30 days.
         #[arg(long, value_name = "ID")]
         session: Option<String>,
@@ -68,7 +69,8 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Block until the given sessions/subagents finish (exit 0; 2 on timeout; 1 if not found).
+    /// Block until the given sessions/subagents finish (exit 0 all ok; 3 finished but a subagent
+    /// failed or was killed; 2 on timeout; 1 if not found).
     Wait {
         /// Ids or unique prefixes (`self` is not allowed: it would never finish).
         #[arg(required = true)]
@@ -115,15 +117,35 @@ fn main() -> anyhow::Result<()> {
         std::time::Duration::MAX // --hours 0: no limit
     };
     match cli.cmd {
-        Some(Cmd::Ls { json, state, session, needle, flat }) => {
-            cli::ls(window, &cli::LsOpts { json, flat, states: state, session, needle })
-        }
-        Some(Cmd::Tail { id, follow, items, full, json }) => cli::tail(&id, follow, items, full, json),
+        Some(Cmd::Ls {
+            json,
+            state,
+            session,
+            needle,
+            flat,
+        }) => cli::ls(
+            window,
+            &cli::LsOpts {
+                json,
+                flat,
+                states: state,
+                session,
+                needle,
+            },
+        ),
+        Some(Cmd::Tail {
+            id,
+            follow,
+            items,
+            full,
+            json,
+        }) => cli::tail(&id, follow, items, full, json),
         Some(Cmd::Wait { ids, timeout, poll }) => {
             let timeout = timeout.map(|s| std::time::Duration::from_secs_f64(s.max(0.0)));
             let poll = std::time::Duration::from_millis(poll.max(50));
-            if !cli::wait(&ids, timeout, poll)? {
-                std::process::exit(2);
+            let code = cli::wait(&ids, timeout, poll)?.exit_code();
+            if code != 0 {
+                std::process::exit(code);
             }
             Ok(())
         }
@@ -153,7 +175,11 @@ fn main() -> anyhow::Result<()> {
                 }
                 HooksCmd::Status => {
                     let on = hooks::is_installed(&settings);
-                    println!("hooks: {}  ({})", if on { "installed" } else { "not installed" }, settings.display());
+                    println!(
+                        "hooks: {}  ({})",
+                        if on { "installed" } else { "not installed" },
+                        settings.display()
+                    );
                     println!("events: {}", hooks::events_path().display());
                 }
             }
@@ -182,12 +208,22 @@ fn install_crash_log() {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let bt = std::backtrace::Backtrace::force_capture();
-        let entry = format!("=== kg {} crashed at unix {secs} ===\n{info}\n{bt}\n", env!("CARGO_PKG_VERSION"));
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
+        let entry = format!(
+            "=== kg {} crashed at unix {secs} ===\n{info}\n{bt}\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("crash.log"))
+        {
             use std::io::Write;
             let _ = f.write_all(entry.as_bytes());
         }
         previous(info);
-        eprintln!("kg crashed; details were saved to {}", dir.join("crash.log").display());
+        eprintln!(
+            "kg crashed; details were saved to {}",
+            dir.join("crash.log").display()
+        );
     }));
 }

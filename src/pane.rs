@@ -2,8 +2,7 @@
 
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
-use vt100::{MouseProtocolEncoding, MouseProtocolMode};
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -12,6 +11,7 @@ use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 
 #[derive(Default)]
 pub struct Signals {
@@ -37,7 +37,10 @@ pub enum Launch {
     New,
     Resume(String),
     /// Copy the parent's conversation into a new session running in parallel.
-    Fork { parent: String, prompt: Option<String> },
+    Fork {
+        parent: String,
+        prompt: Option<String>,
+    },
 }
 
 pub struct Pane {
@@ -46,8 +49,8 @@ pub struct Pane {
     pub parser: Arc<Mutex<vt100::Parser<Bell>>>,
     pub signals: Arc<Signals>,
     writer: Box<dyn Write + Send>,
-    master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
+    master: Master,
+    child: Proc,
     pub exited: Option<String>,
     size: (u16, u16),
 }
@@ -67,7 +70,12 @@ impl Pane {
         cols: u16,
     ) -> Result<Self> {
         let pty = native_pty_system()
-            .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
             .context("opening a pseudo-terminal")?;
         let claude = std::env::var("KG_CLAUDE").unwrap_or_else(|_| "claude".into());
         let mut cmd = CommandBuilder::new(claude);
@@ -98,6 +106,7 @@ impl Pane {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("KG_SESSION", &session_id);
+        cmd.env_remove("KG_HANDOVER");
         let child = pty.slave.spawn_command(cmd).context("starting claude")?;
         drop(pty.slave);
 
@@ -108,35 +117,84 @@ impl Pane {
             5000,
             Bell(signals.clone()),
         )));
-        let mut reader = pty.master.try_clone_reader()?;
+        let reader = pty.master.try_clone_reader()?;
         let writer = pty.master.take_writer()?;
-        {
-            let parser = parser.clone();
-            let signals = signals.clone();
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 16384];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            parser.lock().unwrap().process(&buf[..n]);
-                            signals.dirty.store(true, Ordering::Relaxed);
-                        }
-                    }
-                }
-            });
-        }
+        start_reader(reader, parser.clone(), signals.clone());
         Ok(Self {
             session_id,
             cwd,
             parser,
             signals,
             writer,
-            master: pty.master,
-            child,
+            master: Master::Portable(pty.master),
+            child: Proc::Portable(child),
             exited: None,
             size: (rows, cols),
         })
+    }
+
+    /// Prepare to hand this terminal to a new kg process (in-place update):
+    /// a duplicate of the PTY master without close-on-exec, plus the child pid.
+    #[cfg(unix)]
+    pub fn handover(&self) -> Option<Handover> {
+        if self.exited.is_some() {
+            return None;
+        }
+        let fd = match &self.master {
+            Master::Portable(m) => m.as_raw_fd()?,
+            Master::Raw(f) => std::os::fd::AsRawFd::as_raw_fd(f),
+        };
+        let pid = match &self.child {
+            Proc::Portable(c) => c.process_id()? as i32,
+            Proc::Pid(p) => *p,
+        };
+        // dup() gives a descriptor without FD_CLOEXEC, so it survives exec.
+        let dup = unsafe { libc::dup(fd) };
+        (dup >= 0).then(|| Handover {
+            session_id: self.session_id.clone(),
+            cwd: self.cwd.clone(),
+            fd: dup,
+            pid,
+            rows: self.size.0,
+            cols: self.size.1,
+        })
+    }
+
+    /// Take over a terminal handed over by the previous kg process.
+    #[cfg(unix)]
+    pub fn adopt(h: Handover) -> Result<Self> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let fd = unsafe { OwnedFd::from_raw_fd(h.fd) };
+        unsafe {
+            let flags = libc::fcntl(h.fd, libc::F_GETFD);
+            libc::fcntl(h.fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+        let reader = std::fs::File::from(fd.try_clone()?);
+        let writer = std::fs::File::from(fd.try_clone()?);
+        let signals = Arc::new(Signals::default());
+        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
+            nz(h.rows),
+            nz(h.cols),
+            5000,
+            Bell(signals.clone()),
+        )));
+        start_reader(Box::new(reader), parser.clone(), signals.clone());
+        let pane = Self {
+            session_id: h.session_id,
+            cwd: h.cwd,
+            parser,
+            signals,
+            writer: Box::new(writer),
+            master: Master::Raw(fd),
+            child: Proc::Pid(h.pid),
+            exited: None,
+            size: (h.rows, h.cols),
+        };
+        // Our screen starts blank: a size change makes Claude redraw itself.
+        set_winsize(&pane.master, h.rows, h.cols.saturating_sub(1).max(1));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        set_winsize(&pane.master, h.rows, h.cols);
+        Ok(pane)
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
@@ -145,18 +203,47 @@ impl Pane {
         }
         self.size = (rows, cols);
         self.parser.lock().unwrap().set_size(nz(rows), nz(cols));
-        let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        set_winsize(&self.master, rows, cols);
     }
 
     pub fn poll_exit(&mut self) {
-        if self.exited.is_none()
-            && let Ok(Some(status)) = self.child.try_wait() {
-                self.exited = Some(format!("exited ({})", status.exit_code()));
+        if self.exited.is_some() {
+            return;
+        }
+        match &mut self.child {
+            Proc::Portable(c) => {
+                if let Ok(Some(status)) = c.try_wait() {
+                    self.exited = Some(format!("exited ({})", status.exit_code()));
+                }
             }
+            #[cfg(unix)]
+            Proc::Pid(pid) => {
+                let mut status = 0;
+                let r = unsafe { libc::waitpid(*pid, &mut status, libc::WNOHANG) };
+                if r == *pid {
+                    let code = if libc::WIFEXITED(status) {
+                        libc::WEXITSTATUS(status)
+                    } else {
+                        -1
+                    };
+                    self.exited = Some(format!("exited ({code})"));
+                } else if r < 0 {
+                    self.exited = Some("exited".into());
+                }
+            }
+        }
     }
 
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
+        match &mut self.child {
+            Proc::Portable(c) => {
+                let _ = c.kill();
+            }
+            #[cfg(unix)]
+            Proc::Pid(pid) => unsafe {
+                libc::kill(*pid, libc::SIGHUP);
+            },
+        }
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
@@ -217,7 +304,8 @@ impl Pane {
     pub fn scroll(&mut self, delta: isize) {
         let mut p = self.parser.lock().unwrap();
         let cur = p.screen().scrollback();
-        p.screen_mut().set_scrollback(cur.saturating_add_signed(delta));
+        p.screen_mut()
+            .set_scrollback(cur.saturating_add_signed(delta));
     }
 
     pub fn scroll_to_bottom(&mut self) {
@@ -234,22 +322,36 @@ impl Pane {
         let screen = p.screen();
         for row in 0..area.height {
             for col in 0..area.width {
-                let Some(cell) = screen.cell(row, col) else { continue };
+                let Some(cell) = screen.cell(row, col) else {
+                    continue;
+                };
                 if cell.is_wide_continuation() {
                     continue;
                 }
-                let Some(out) = buf.cell_mut((area.x + col, area.y + row)) else { continue };
+                let Some(out) = buf.cell_mut((area.x + col, area.y + row)) else {
+                    continue;
+                };
                 let sym = cell.contents();
                 out.set_symbol(if sym.is_empty() { " " } else { sym });
                 let mut style = Style::default()
                     .fg(color(cell.fgcolor()))
                     .bg(color(cell.bgcolor()));
                 let mut m = Modifier::empty();
-                if cell.bold() { m |= Modifier::BOLD; }
-                if cell.dim() { m |= Modifier::DIM; }
-                if cell.italic() { m |= Modifier::ITALIC; }
-                if cell.underline() { m |= Modifier::UNDERLINED; }
-                if cell.inverse() { m |= Modifier::REVERSED; }
+                if cell.bold() {
+                    m |= Modifier::BOLD;
+                }
+                if cell.dim() {
+                    m |= Modifier::DIM;
+                }
+                if cell.italic() {
+                    m |= Modifier::ITALIC;
+                }
+                if cell.underline() {
+                    m |= Modifier::UNDERLINED;
+                }
+                if cell.inverse() {
+                    m |= Modifier::REVERSED;
+                }
                 style = style.add_modifier(m);
                 out.set_style(style);
             }
@@ -264,8 +366,77 @@ impl Pane {
 
 impl Drop for Pane {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        self.kill();
     }
+}
+
+enum Master {
+    Portable(Box<dyn MasterPty + Send>),
+    /// A PTY master inherited from the previous kg process.
+    #[cfg(unix)]
+    Raw(std::os::fd::OwnedFd),
+}
+
+enum Proc {
+    Portable(Box<dyn Child + Send + Sync>),
+    /// A child inherited across exec (still our child, so waitpid works).
+    #[cfg(unix)]
+    Pid(i32),
+}
+
+/// What a new kg process needs to take over a running session.
+#[cfg(unix)]
+pub struct Handover {
+    pub session_id: String,
+    pub cwd: PathBuf,
+    pub fd: i32,
+    pub pid: i32,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+fn set_winsize(master: &Master, rows: u16, cols: u16) {
+    match master {
+        Master::Portable(m) => {
+            let _ = m.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+        #[cfg(unix)]
+        Master::Raw(fd) => {
+            let ws = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            unsafe {
+                libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(fd), libc::TIOCSWINSZ, &ws);
+            }
+        }
+    }
+}
+
+fn start_reader(
+    mut reader: Box<dyn Read + Send>,
+    parser: Arc<Mutex<vt100::Parser<Bell>>>,
+    signals: Arc<Signals>,
+) {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16384];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    parser.lock().unwrap().process(&buf[..n]);
+                    signals.dirty.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    });
 }
 
 fn color(c: vt100::Color) -> Color {
@@ -454,7 +625,11 @@ mod tests {
     #[test]
     fn ctrl_letters() {
         for (i, c) in ('a'..='z').enumerate() {
-            assert_eq!(enc(KeyCode::Char(c), CTRL).unwrap(), vec![i as u8 + 1], "ctrl+{c}");
+            assert_eq!(
+                enc(KeyCode::Char(c), CTRL).unwrap(),
+                vec![i as u8 + 1],
+                "ctrl+{c}"
+            );
             let upper = c.to_ascii_uppercase();
             assert_eq!(
                 enc(KeyCode::Char(upper), CTRL | SHIFT).unwrap(),
@@ -500,7 +675,10 @@ mod tests {
     fn alt_prefixes_esc() {
         assert_eq!(enc(KeyCode::Char('x'), ALT).unwrap(), b"\x1bx");
         assert_eq!(enc(KeyCode::Char('B'), ALT | SHIFT).unwrap(), b"\x1bB");
-        assert_eq!(enc(KeyCode::Char('c'), ALT | CTRL).unwrap(), vec![0x1b, 0x03]);
+        assert_eq!(
+            enc(KeyCode::Char('c'), ALT | CTRL).unwrap(),
+            vec![0x1b, 0x03]
+        );
         // Alt on non-char keys does not prefix (it uses the modifier form instead).
         assert_eq!(enc(KeyCode::Up, ALT).unwrap(), b"\x1b[1;3A");
     }
@@ -566,7 +744,13 @@ mod tests {
 
     #[test]
     fn mouse_none_mode_sends_nothing() {
-        for kind in [K::Down(Left), K::Up(Left), K::ScrollUp, K::Drag(Left), K::Moved] {
+        for kind in [
+            K::Down(Left),
+            K::Up(Left),
+            K::ScrollUp,
+            K::Drag(Left),
+            K::Moved,
+        ] {
             assert_eq!(encode_mouse(M::None, E::Sgr, kind, NONE, 0, 0), None);
             assert_eq!(encode_mouse(M::None, E::Default, kind, NONE, 0, 0), None);
         }
@@ -576,12 +760,21 @@ mod tests {
     fn mouse_sgr_press_release() {
         let m = M::PressRelease;
         assert_eq!(sgr(m, K::Down(Left), NONE, 0, 0).unwrap(), "\x1b[<0;1;1M");
-        assert_eq!(sgr(m, K::Down(Middle), NONE, 4, 9).unwrap(), "\x1b[<1;5;10M");
-        assert_eq!(sgr(m, K::Down(Right), NONE, 79, 23).unwrap(), "\x1b[<2;80;24M");
+        assert_eq!(
+            sgr(m, K::Down(Middle), NONE, 4, 9).unwrap(),
+            "\x1b[<1;5;10M"
+        );
+        assert_eq!(
+            sgr(m, K::Down(Right), NONE, 79, 23).unwrap(),
+            "\x1b[<2;80;24M"
+        );
         assert_eq!(sgr(m, K::Up(Left), NONE, 0, 0).unwrap(), "\x1b[<0;1;1m");
         assert_eq!(sgr(m, K::Up(Right), NONE, 2, 3).unwrap(), "\x1b[<2;3;4m");
         // SGR has no coordinate limit.
-        assert_eq!(sgr(m, K::Down(Left), NONE, 499, 299).unwrap(), "\x1b[<0;500;300M");
+        assert_eq!(
+            sgr(m, K::Down(Left), NONE, 499, 299).unwrap(),
+            "\x1b[<0;500;300M"
+        );
     }
 
     #[test]
@@ -592,7 +785,10 @@ mod tests {
         assert_eq!(sgr(m, K::ScrollLeft, NONE, 0, 0).unwrap(), "\x1b[<66;1;1M");
         assert_eq!(sgr(m, K::ScrollRight, NONE, 0, 0).unwrap(), "\x1b[<67;1;1M");
         // Wheel is reported even in X10 press mode.
-        assert_eq!(sgr(M::Press, K::ScrollDown, NONE, 1, 1).unwrap(), "\x1b[<65;2;2M");
+        assert_eq!(
+            sgr(M::Press, K::ScrollDown, NONE, 1, 1).unwrap(),
+            "\x1b[<65;2;2M"
+        );
     }
 
     #[test]
@@ -601,17 +797,32 @@ mod tests {
         assert_eq!(sgr(m, K::Down(Left), SHIFT, 0, 0).unwrap(), "\x1b[<4;1;1M");
         assert_eq!(sgr(m, K::Down(Left), ALT, 0, 0).unwrap(), "\x1b[<8;1;1M");
         assert_eq!(sgr(m, K::Down(Left), CTRL, 0, 0).unwrap(), "\x1b[<16;1;1M");
-        assert_eq!(sgr(m, K::Down(Right), CTRL | SHIFT, 0, 0).unwrap(), "\x1b[<22;1;1M");
+        assert_eq!(
+            sgr(m, K::Down(Right), CTRL | SHIFT, 0, 0).unwrap(),
+            "\x1b[<22;1;1M"
+        );
         assert_eq!(sgr(m, K::ScrollUp, CTRL, 0, 0).unwrap(), "\x1b[<80;1;1M");
         assert_eq!(sgr(m, K::Up(Left), ALT, 0, 0).unwrap(), "\x1b[<8;1;1m");
     }
 
     #[test]
     fn mouse_sgr_drag_and_motion() {
-        assert_eq!(sgr(M::ButtonMotion, K::Drag(Left), NONE, 5, 6).unwrap(), "\x1b[<32;6;7M");
-        assert_eq!(sgr(M::AnyMotion, K::Drag(Right), CTRL, 0, 0).unwrap(), "\x1b[<50;1;1M");
-        assert_eq!(sgr(M::AnyMotion, K::Moved, NONE, 2, 2).unwrap(), "\x1b[<35;3;3M");
-        assert_eq!(sgr(M::AnyMotion, K::Moved, SHIFT, 0, 0).unwrap(), "\x1b[<39;1;1M");
+        assert_eq!(
+            sgr(M::ButtonMotion, K::Drag(Left), NONE, 5, 6).unwrap(),
+            "\x1b[<32;6;7M"
+        );
+        assert_eq!(
+            sgr(M::AnyMotion, K::Drag(Right), CTRL, 0, 0).unwrap(),
+            "\x1b[<50;1;1M"
+        );
+        assert_eq!(
+            sgr(M::AnyMotion, K::Moved, NONE, 2, 2).unwrap(),
+            "\x1b[<35;3;3M"
+        );
+        assert_eq!(
+            sgr(M::AnyMotion, K::Moved, SHIFT, 0, 0).unwrap(),
+            "\x1b[<39;1;1M"
+        );
     }
 
     #[test]
@@ -626,7 +837,10 @@ mod tests {
         }
         // X10 press mode: no releases, no modifiers.
         assert_eq!(sgr(M::Press, K::Up(Left), NONE, 0, 0), None);
-        assert_eq!(sgr(M::Press, K::Down(Left), CTRL, 0, 0).unwrap(), "\x1b[<0;1;1M");
+        assert_eq!(
+            sgr(M::Press, K::Down(Left), CTRL, 0, 0).unwrap(),
+            "\x1b[<0;1;1M"
+        );
         // Every mode above None reports presses and wheel.
         for m in [M::Press, M::PressRelease, M::ButtonMotion, M::AnyMotion] {
             assert!(sgr(m, K::Down(Left), NONE, 0, 0).is_some(), "{m:?}");
@@ -640,19 +854,44 @@ mod tests {
 
     #[test]
     fn mouse_legacy_default_encoding() {
-        let enc = |kind, mods, c, r| encode_mouse(M::AnyMotion, E::Default, kind, mods, c, r).unwrap();
+        let enc =
+            |kind, mods, c, r| encode_mouse(M::AnyMotion, E::Default, kind, mods, c, r).unwrap();
         assert_eq!(enc(K::Down(Left), NONE, 0, 0), b"\x1b[M\x20\x21\x21");
-        assert_eq!(enc(K::Down(Right), NONE, 9, 4), vec![0x1b, b'[', b'M', 34, 42, 37]);
+        assert_eq!(
+            enc(K::Down(Right), NONE, 9, 4),
+            vec![0x1b, b'[', b'M', 34, 42, 37]
+        );
         // Release is button 3, keeping modifiers.
         assert_eq!(enc(K::Up(Right), NONE, 0, 0), b"\x1b[M\x23\x21\x21");
-        assert_eq!(enc(K::Up(Left), CTRL, 0, 0), vec![0x1b, b'[', b'M', 32 + 19, 33, 33]);
-        assert_eq!(enc(K::ScrollUp, NONE, 0, 0), vec![0x1b, b'[', b'M', 32 + 64, 33, 33]);
-        assert_eq!(enc(K::ScrollDown, NONE, 0, 0), vec![0x1b, b'[', b'M', 32 + 65, 33, 33]);
-        assert_eq!(enc(K::Drag(Left), NONE, 0, 0), vec![0x1b, b'[', b'M', 32 + 32, 33, 33]);
-        assert_eq!(enc(K::Moved, NONE, 0, 0), vec![0x1b, b'[', b'M', 32 + 35, 33, 33]);
+        assert_eq!(
+            enc(K::Up(Left), CTRL, 0, 0),
+            vec![0x1b, b'[', b'M', 32 + 19, 33, 33]
+        );
+        assert_eq!(
+            enc(K::ScrollUp, NONE, 0, 0),
+            vec![0x1b, b'[', b'M', 32 + 64, 33, 33]
+        );
+        assert_eq!(
+            enc(K::ScrollDown, NONE, 0, 0),
+            vec![0x1b, b'[', b'M', 32 + 65, 33, 33]
+        );
+        assert_eq!(
+            enc(K::Drag(Left), NONE, 0, 0),
+            vec![0x1b, b'[', b'M', 32 + 32, 33, 33]
+        );
+        assert_eq!(
+            enc(K::Moved, NONE, 0, 0),
+            vec![0x1b, b'[', b'M', 32 + 35, 33, 33]
+        );
         // Coordinates clamp at 223 so each byte stays <= 255.
-        assert_eq!(enc(K::Down(Left), NONE, 222, 0), vec![0x1b, b'[', b'M', 32, 255, 33]);
-        assert_eq!(enc(K::Down(Left), NONE, 1000, 500), vec![0x1b, b'[', b'M', 32, 255, 255]);
+        assert_eq!(
+            enc(K::Down(Left), NONE, 222, 0),
+            vec![0x1b, b'[', b'M', 32, 255, 33]
+        );
+        assert_eq!(
+            enc(K::Down(Left), NONE, 1000, 500),
+            vec![0x1b, b'[', b'M', 32, 255, 255]
+        );
     }
 
     #[test]
@@ -679,7 +918,10 @@ mod tests {
         }
         p.screen_mut().set_scrollback(1000);
         let max = p.screen().scrollback();
-        assert!(max > 0 && max < 100, "clamped to available history, got {max}");
+        assert!(
+            max > 0 && max < 100,
+            "clamped to available history, got {max}"
+        );
         p.screen_mut().set_scrollback(0);
         assert_eq!(p.screen().scrollback(), 0);
     }

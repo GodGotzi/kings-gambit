@@ -6,10 +6,12 @@ your background subagents and other Claude sessions are doing:
 - `kg ls --session self --flat` lists your own session's subagents (id, type, description,
   state, age). Add `--json` for objects with `id`, `session_id`, `description`, `state`, ...
   `state` is one of: working, needs input (likely a permission prompt), idle, done, inactive.
-  Filters: `--state done,needs-input`, `--match <text>`, `--session <id-prefix|self>`.
+  Done subagents have `outcome` ok, failed (e.g. API error/usage limit) or killed (else unknown).
+  Filters: `--state done,needs-input` (or `failed`), `--match <text>`, `--session <id-prefix|self>`.
   `kg ls --json` lists all recent sessions; `--hours 24` looks further back (`0` = no limit).
 - After launching background subagents: `kg wait <id>... --timeout 600` blocks until they are
-  done (exit 0), or exits 2 on timeout (run it again). Give that Bash call a 600000 ms timeout,
+  done (exit 0; 3 if one failed or was killed), or exits 2 on timeout (run it again). Give that
+  Bash call a 600000 ms timeout,
   or use a smaller `--timeout`. Then `kg result <id>` prints each one's final answer.
 - `kg tail <id-prefix> -n 20` prints the last 20 transcript items (`--json` for JSON lines).
   Keep `-n` small; never use `-f` (it blocks).

@@ -21,10 +21,9 @@
 use crate::hooks::HookEvent;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +60,8 @@ const CONTEXT_BUDGET: usize = 9000;
 const TASK_MAX: usize = 160;
 const LOCK_WAIT: Duration = Duration::from_millis(200);
 const LOCK_STALE: Duration = Duration::from_secs(2);
+/// Finished forks older than this are dropped whenever the registry is written.
+pub const PRUNE_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
 
 pub fn registry_path() -> PathBuf {
     crate::hooks::state_dir().join("forks.json")
@@ -97,12 +98,14 @@ pub fn fork_prompt(parent: &str, task: &str) -> String {
 
 /// Apply `f` to one fork under the lock; Ok(false) if there is no such fork.
 pub fn update(id: &str, f: impl FnOnce(&mut Fork)) -> Result<bool> {
-    update_at(&registry_path(), |forks| match forks.iter_mut().find(|k| k.id == id) {
-        Some(k) => {
-            f(k);
-            true
+    update_at(&registry_path(), |forks| {
+        match forks.iter_mut().find(|k| k.id == id) {
+            Some(k) => {
+                f(k);
+                true
+            }
+            None => false,
         }
-        None => false,
     })
 }
 
@@ -168,7 +171,8 @@ pub fn on_hook_event_at(path: &Path, ev: &HookEvent, last_msg: Option<&str>) -> 
 
 /// The stdout JSON that injects `context` for `event`.
 pub fn hook_output(event: &str, context: &str) -> String {
-    json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}).to_string()
+    json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}})
+        .to_string()
 }
 
 /// What `ev` means for a fork's state; None = no change.
@@ -180,9 +184,15 @@ fn fork_transition(ev: &HookEvent) -> Option<ForkState> {
         "Notification" => match ev.notification_type.as_deref() {
             // idle_prompt fires ~60 s after a finished turn: keep Done.
             Some(
-                "idle_prompt" | "auth_success" | "auth_storage_failure" | "elicitation_complete"
-                | "elicitation_response" | "agent_completed" | "plugin_notification"
-                | "quota_auto_resume_fired" | "quota_auto_resume_disabled",
+                "idle_prompt"
+                | "auth_success"
+                | "auth_storage_failure"
+                | "elicitation_complete"
+                | "elicitation_response"
+                | "agent_completed"
+                | "plugin_notification"
+                | "quota_auto_resume_fired"
+                | "quota_auto_resume_disabled",
             ) => None,
             _ => Some(NeedsInput),
         },
@@ -196,14 +206,21 @@ fn fork_transition(ev: &HookEvent) -> Option<ForkState> {
 /// changed. `updated` only moves when the state changes or a turn finishes,
 /// so repeated tool events cause no writes.
 pub fn apply_event(forks: &mut [Fork], ev: &HookEvent, last_msg: Option<&str>) -> bool {
-    let Some(f) = forks.iter_mut().find(|f| f.id == ev.session_id) else { return false };
-    let Some(new) = fork_transition(ev) else { return false };
+    let Some(f) = forks.iter_mut().find(|f| f.id == ev.session_id) else {
+        return false;
+    };
+    let Some(new) = fork_transition(ev) else {
+        return false;
+    };
     if ev.ts < f.updated {
         return false;
     }
     match ev.event.as_str() {
         "Stop" => {
-            f.result = last_msg.map(str::trim).filter(|m| !m.is_empty()).map(|m| truncate(m, RESULT_MAX));
+            f.result = last_msg
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(|m| truncate(m, RESULT_MAX));
         }
         "StopFailure" => {
             let err = ev.message.as_deref().unwrap_or("unknown error");
@@ -235,18 +252,23 @@ pub fn announcement(forks: &[Fork], sid: &str, event: &str) -> Option<(String, V
     use ForkState::*;
     let mine = forks.iter().filter(|f| f.parent == sid && f.id != sid);
     let listed: Vec<&Fork> = match event {
-        "UserPromptSubmit" | "SessionStart" => {
-            mine.filter(|f| matches!(f.state, Working | NeedsInput) || needs_announce(f)).collect()
-        }
+        "UserPromptSubmit" | "SessionStart" => mine
+            .filter(|f| matches!(f.state, Working | NeedsInput) || needs_announce(f))
+            .collect(),
         "PostToolUse" => mine
-            .filter(|f| needs_announce(f) && (f.announced.is_none() || matches!(f.state, Done | Ended)))
+            .filter(|f| {
+                needs_announce(f) && (f.announced.is_none() || matches!(f.state, Done | Ended))
+            })
             .collect(),
         _ => return None,
     };
     if listed.is_empty() {
         return None;
     }
-    let with_summary = listed.iter().filter(|f| needs_announce(f) && f.result.is_some()).count();
+    let with_summary = listed
+        .iter()
+        .filter(|f| needs_announce(f) && f.result.is_some())
+        .count();
     let budget = CONTEXT_BUDGET
         .saturating_sub(600 + listed.len() * 250)
         .checked_div(with_summary)
@@ -275,7 +297,10 @@ pub fn announcement(forks: &[Fork], sid: &str, event: &str) -> Option<(String, V
             Done => summary("finished"),
             Ended => summary("closed"),
         };
-        text.push_str(&format!("\n- fork {id} \"{}\": {status}", task.replace('"', "'")));
+        text.push_str(&format!(
+            "\n- fork {id} \"{}\": {status}",
+            task.replace('"', "'")
+        ));
     }
     text.push_str("\nCoordinate: don't duplicate their work; use their results.");
     let text = truncate_chars(&text, CONTEXT_BUDGET);
@@ -316,7 +341,9 @@ fn truncate_chars(s: &str, max: usize) -> String {
 }
 
 fn to_ms(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn from_ms(ms: u64) -> SystemTime {
@@ -355,7 +382,10 @@ fn to_json(f: &Fork) -> Value {
         m.insert("result".into(), json!(r));
     }
     if let Some((s, t)) = f.announced {
-        m.insert("announced".into(), json!({"state": state_str(s), "updated_ms": to_ms(t)}));
+        m.insert(
+            "announced".into(),
+            json!({"state": state_str(s), "updated_ms": to_ms(t)}),
+        );
     }
     Value::Object(m)
 }
@@ -365,7 +395,10 @@ fn from_json(v: &Value) -> Option<Fork> {
     let ms = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).map(from_ms);
     let id = s("id").filter(|i| !i.is_empty())?;
     let announced = v.get("announced").and_then(|a| {
-        Some((parse_state(a.get("state")?.as_str()?)?, ms(a, "updated_ms")?))
+        Some((
+            parse_state(a.get("state")?.as_str()?)?,
+            ms(a, "updated_ms")?,
+        ))
     });
     let created = ms(v, "created_ms").unwrap_or(UNIX_EPOCH);
     Some(Fork {
@@ -374,7 +407,10 @@ fn from_json(v: &Value) -> Option<Fork> {
         task: s("task").unwrap_or_default(),
         cwd: s("cwd").unwrap_or_default(),
         created,
-        state: s("state").as_deref().and_then(parse_state).unwrap_or(ForkState::Working),
+        state: s("state")
+            .as_deref()
+            .and_then(parse_state)
+            .unwrap_or(ForkState::Working),
         updated: ms(v, "updated_ms").unwrap_or(created),
         result: s("result"),
         announced,
@@ -383,36 +419,35 @@ fn from_json(v: &Value) -> Option<Fork> {
 
 /// Forks in the registry at `path` (missing/corrupt = empty; bad entries skipped).
 pub fn load_from(path: &Path) -> Vec<Fork> {
-    let Ok(data) = fs::read(path) else { return Vec::new() };
+    let Ok(data) = fs::read(path) else {
+        return Vec::new();
+    };
     match serde_json::from_slice::<Value>(&data) {
         Ok(Value::Array(a)) => a.iter().filter_map(from_json).collect(),
         _ => Vec::new(),
     }
 }
 
-/// Atomically replace the registry (temp file + rename).
+/// Atomically replace the registry (0600 temp file + rename, dir 0700).
 fn write_to(path: &Path, forks: &[Fork]) -> Result<()> {
-    static N: AtomicUsize = AtomicUsize::new(0);
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    let text = serde_json::to_string_pretty(&Value::Array(forks.iter().map(to_json).collect()))?;
-    let tmp = path.with_extension(format!(
-        "json.tmp{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let res = (|| -> Result<()> {
-        let mut f = File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.write_all(b"\n")?;
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res.with_context(|| format!("writing {}", path.display()))
+    let mut text =
+        serde_json::to_string_pretty(&Value::Array(forks.iter().map(to_json).collect()))?;
+    text.push('\n');
+    crate::hooks::write_private(path, text.as_bytes())
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// Drop finished (Done/Ended) forks whose last update is older than
+/// PRUNE_AFTER. Returns true if any were removed.
+pub fn prune(forks: &mut Vec<Fork>, now: SystemTime) -> bool {
+    let before = forks.len();
+    forks.retain(|f| {
+        let old = now
+            .duration_since(f.updated)
+            .is_ok_and(|age| age > PRUNE_AFTER);
+        !(old && matches!(f.state, ForkState::Done | ForkState::Ended))
+    });
+    forks.len() != before
 }
 
 pub fn lock_path(registry: &Path) -> PathBuf {
@@ -432,13 +467,14 @@ impl Drop for Lock {
 /// backoff for up to `wait`; a lock older than LOCK_STALE is removed.
 pub fn lock(registry: &Path, wait: Duration) -> Result<Lock> {
     let path = lock_path(registry);
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        crate::hooks::ensure_private_dir(dir)
+            .with_context(|| format!("creating {}", dir.display()))?;
     }
     let start = std::time::Instant::now();
     let mut pause = Duration::from_millis(1);
     loop {
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        match crate::hooks::open_private(OpenOptions::new().write(true).create_new(true), &path) {
             Ok(mut f) => {
                 let _ = write!(f, "{}", std::process::id());
                 return Ok(Lock(path));
@@ -465,7 +501,7 @@ pub fn lock(registry: &Path, wait: Duration) -> Result<Lock> {
 }
 
 /// Locked read-modify-write. `f` returns (changed, value); the file is only
-/// rewritten when `changed`.
+/// rewritten when `changed` (and then old finished forks are pruned too).
 pub fn update_at<R>(path: &Path, f: impl FnOnce(&mut Vec<Fork>) -> R) -> Result<R::Out>
 where
     R: Changed,
@@ -474,6 +510,7 @@ where
     let mut forks = load_from(path);
     let (changed, out) = f(&mut forks).split();
     if changed {
+        prune(&mut forks, SystemTime::now());
         write_to(path, &forks)?;
     }
     Ok(out)
@@ -500,7 +537,14 @@ impl<T> Changed for (bool, T) {
     }
 }
 
-pub fn add_at(path: &Path, id: &str, parent: &str, task: &str, cwd: &str, now: SystemTime) -> Result<()> {
+pub fn add_at(
+    path: &Path,
+    id: &str,
+    parent: &str,
+    task: &str,
+    cwd: &str,
+    now: SystemTime,
+) -> Result<()> {
     if id.is_empty() {
         bail!("empty fork id");
     }
@@ -537,6 +581,15 @@ pub fn remove_at(path: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Test timestamps are small offsets from a recent base, so that pruning
+    /// (relative to the real clock) leaves them alone. Shadows `super::from_ms`.
+    fn from_ms(ms: u64) -> SystemTime {
+        static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        super::from_ms(*BASE.get_or_init(|| to_ms(SystemTime::now()) - 60_000) + ms)
+    }
 
     fn tmpdir(tag: &str) -> PathBuf {
         static N: AtomicUsize = AtomicUsize::new(0);
@@ -638,7 +691,14 @@ mod tests {
         assert_eq!(v[0].state, ForkState::Working);
         add_at(&p, F1, P, "t", "/w", from_ms(1)).unwrap();
         assert_eq!(load_from(&p).len(), 2);
-        assert!(on_hook_event_at(&p.with_file_name("missing.json"), &ev("UserPromptSubmit", P, 2), None).is_none());
+        assert!(
+            on_hook_event_at(
+                &p.with_file_name("missing.json"),
+                &ev("UserPromptSubmit", P, 2),
+                None
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -648,13 +708,21 @@ mod tests {
         let t = std::time::Instant::now();
         assert!(lock(&p, Duration::from_millis(50)).is_err(), "held");
         assert!(t.elapsed() >= Duration::from_millis(50));
-        assert!(add_at(&p, F1, P, "t", "/w", from_ms(1)).is_err(), "writers give up");
+        assert!(
+            add_at(&p, F1, P, "t", "/w", from_ms(1)).is_err(),
+            "writers give up"
+        );
         drop(l);
         assert!(!lock_path(&p).exists());
         // A stale lock (crashed writer) is broken.
         fs::write(lock_path(&p), "999999").unwrap();
         let old = SystemTime::now() - Duration::from_secs(10);
-        File::options().write(true).open(lock_path(&p)).unwrap().set_modified(old).unwrap();
+        File::options()
+            .write(true)
+            .open(lock_path(&p))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
         add_at(&p, F1, P, "t", "/w", from_ms(1)).unwrap();
         assert_eq!(load_from(&p).len(), 1);
         assert!(!lock_path(&p).exists());
@@ -695,7 +763,14 @@ mod tests {
         let st = |p: &Path| load_from(p)[0].clone();
         on_hook_event_at(&p, &ev("UserPromptSubmit", F1, 2000), None);
         assert_eq!(st(&p).state, Working);
-        on_hook_event_at(&p, &HookEvent { tool_name: Some("Bash".into()), ..ev("PermissionRequest", F1, 2100) }, None);
+        on_hook_event_at(
+            &p,
+            &HookEvent {
+                tool_name: Some("Bash".into()),
+                ..ev("PermissionRequest", F1, 2100)
+            },
+            None,
+        );
         assert_eq!(st(&p).state, NeedsInput);
         assert_eq!(st(&p).updated, from_ms(2100));
         on_hook_event_at(&p, &ev("PostToolUse", F1, 2200), None);
@@ -703,7 +778,14 @@ mod tests {
         // Repeated same-state events don't touch the file.
         on_hook_event_at(&p, &ev("PreToolUse", F1, 2300), None);
         assert_eq!(st(&p).updated, from_ms(2200));
-        on_hook_event_at(&p, &HookEvent { notification_type: Some("permission_prompt".into()), ..ev("Notification", F1, 2400) }, None);
+        on_hook_event_at(
+            &p,
+            &HookEvent {
+                notification_type: Some("permission_prompt".into()),
+                ..ev("Notification", F1, 2400)
+            },
+            None,
+        );
         assert_eq!(st(&p).state, NeedsInput);
         let long = "x".repeat(10_000);
         on_hook_event_at(&p, &ev("Stop", F1, 2500), Some(&long));
@@ -711,16 +793,33 @@ mod tests {
         assert_eq!((f.state, f.updated), (Done, from_ms(2500)));
         assert_eq!(f.result.as_ref().unwrap().len(), RESULT_MAX);
         // idle_prompt after a finished turn keeps Done; older events are ignored.
-        on_hook_event_at(&p, &HookEvent { notification_type: Some("idle_prompt".into()), ..ev("Notification", F1, 2600) }, None);
+        on_hook_event_at(
+            &p,
+            &HookEvent {
+                notification_type: Some("idle_prompt".into()),
+                ..ev("Notification", F1, 2600)
+            },
+            None,
+        );
         on_hook_event_at(&p, &ev("PreToolUse", F1, 2450), None);
         assert_eq!(st(&p).state, Done);
         // Another turn, then an API failure.
         on_hook_event_at(&p, &ev("UserPromptSubmit", F1, 2700), None);
         assert_eq!(st(&p).state, Working);
-        on_hook_event_at(&p, &HookEvent { message: Some("API Error: Rate limit reached".into()), ..ev("StopFailure", F1, 2800) }, None);
+        on_hook_event_at(
+            &p,
+            &HookEvent {
+                message: Some("API Error: Rate limit reached".into()),
+                ..ev("StopFailure", F1, 2800)
+            },
+            None,
+        );
         let f = st(&p);
         assert_eq!(f.state, Done);
-        assert_eq!(f.result.as_deref(), Some("[failed] API Error: Rate limit reached"));
+        assert_eq!(
+            f.result.as_deref(),
+            Some("[failed] API Error: Rate limit reached")
+        );
         on_hook_event_at(&p, &ev("SessionEnd", F1, 2900), None);
         assert_eq!(st(&p).state, Ended);
         assert!(st(&p).result.is_some(), "result kept");
@@ -738,7 +837,9 @@ mod tests {
         let out = on_hook_event_at(&p, &ev("UserPromptSubmit", P, 1500), None).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
-        let ctx = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        let ctx = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
         assert!(ctx.starts_with("[King's Gambit] Parallel forks of this session"));
         assert!(ctx.contains("- fork fork1111 \"find the bug in parser.rs\": working"));
         assert!(ctx.contains("- fork fork2222 \"open side conversation\": working"));
@@ -748,14 +849,26 @@ mod tests {
         // PostToolUse: silent while nothing changed.
         assert!(on_hook_event_at(&p, &ev("PostToolUse", P, 1600), None).is_none());
         // Fork 1 finishes.
-        assert!(on_hook_event_at(&p, &ev("Stop", F1, 1700), Some("Found it: off-by-one in lexer.rs:42. Fixed.")).is_none());
+        assert!(
+            on_hook_event_at(
+                &p,
+                &ev("Stop", F1, 1700),
+                Some("Found it: off-by-one in lexer.rs:42. Fixed.")
+            )
+            .is_none()
+        );
         let out = on_hook_event_at(&p, &ev("PostToolUse", P, 1800), None).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
-        let ctx = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        let ctx = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
         assert!(ctx.contains("- fork fork1111 \"find the bug in parser.rs\": finished. Summary: Found it: off-by-one in lexer.rs:42. Fixed. Full: `kg result fork1111`"), "{ctx}");
         assert!(!ctx.contains("fork2222"), "PostToolUse lists only news");
-        assert!(on_hook_event_at(&p, &ev("PostToolUse", P, 1900), None).is_none(), "announced once");
+        assert!(
+            on_hook_event_at(&p, &ev("PostToolUse", P, 1900), None).is_none(),
+            "announced once"
+        );
 
         // Next prompt: the finished fork drops out, the working one stays.
         let out = on_hook_event_at(&p, &ev("UserPromptSubmit", P, 2000), None).unwrap();
@@ -766,7 +879,10 @@ mod tests {
         // Fork 2 ends; nothing else left after it's announced.
         on_hook_event_at(&p, &ev("Stop", F2, 2300), Some("side answer"));
         let out = on_hook_event_at(&p, &ev("UserPromptSubmit", P, 2400), None).unwrap();
-        assert!(out.contains("fork2222 \\\"open side conversation\\\": finished. Summary: side answer"), "{out}");
+        assert!(
+            out.contains("fork2222 \\\"open side conversation\\\": finished. Summary: side answer"),
+            "{out}"
+        );
         assert!(on_hook_event_at(&p, &ev("UserPromptSubmit", P, 2500), None).is_none());
         assert!(on_hook_event_at(&p, &ev("SessionStart", P, 2600), None).is_none());
         // Other parent events never print.
@@ -781,15 +897,26 @@ mod tests {
         let out = on_hook_event_at(&p, &ev("PostToolUse", P, 1500), None).unwrap();
         assert!(out.contains("fork1111") && out.contains("working"));
         on_hook_event_at(&p, &ev("PermissionRequest", F1, 1600), None);
-        assert!(on_hook_event_at(&p, &ev("PostToolUse", P, 1700), None).is_none(), "NeedsInput is not urgent");
+        assert!(
+            on_hook_event_at(&p, &ev("PostToolUse", P, 1700), None).is_none(),
+            "NeedsInput is not urgent"
+        );
         let out = on_hook_event_at(&p, &ev("UserPromptSubmit", P, 1800), None).unwrap();
         assert!(out.contains("waiting for the user"));
         // A second finished turn is announced again with its new result.
         on_hook_event_at(&p, &ev("Stop", F1, 1900), Some("first"));
-        assert!(on_hook_event_at(&p, &ev("PostToolUse", P, 2000), None).unwrap().contains("Summary: first"));
+        assert!(
+            on_hook_event_at(&p, &ev("PostToolUse", P, 2000), None)
+                .unwrap()
+                .contains("Summary: first")
+        );
         on_hook_event_at(&p, &ev("UserPromptSubmit", F1, 2100), None);
         on_hook_event_at(&p, &ev("Stop", F1, 2200), Some("second"));
-        assert!(on_hook_event_at(&p, &ev("PostToolUse", P, 2300), None).unwrap().contains("Summary: second"));
+        assert!(
+            on_hook_event_at(&p, &ev("PostToolUse", P, 2300), None)
+                .unwrap()
+                .contains("Summary: second")
+        );
     }
 
     #[test]
@@ -802,7 +929,9 @@ mod tests {
         }
         let out = on_hook_event_at(&p, &ev("UserPromptSubmit", P, 3), None).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
-        let ctx = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        let ctx = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
         assert!(ctx.chars().count() <= CONTEXT_BUDGET);
         assert!(ctx.contains('…'));
         assert!(ctx.contains("f0000011"));
@@ -817,11 +946,70 @@ mod tests {
     }
 
     #[test]
+    fn old_finished_forks_are_pruned_on_write() {
+        use ForkState::*;
+        let p = tmpdir("prune").join("forks.json");
+        let now = SystemTime::now();
+        let ago = |days: u64| now - Duration::from_secs(days * 24 * 3600);
+        let mk = |id: &str, state, updated| Fork {
+            id: id.into(),
+            parent: P.into(),
+            task: String::new(),
+            cwd: "/w".into(),
+            created: updated,
+            state,
+            updated,
+            result: None,
+            announced: None,
+        };
+        let forks = vec![
+            mk("old-done", Done, ago(8)),
+            mk("old-ended", Ended, ago(30)),
+            mk("old-working", Working, ago(30)),
+            mk("old-waiting", NeedsInput, ago(30)),
+            mk("recent-done", Done, ago(6)),
+        ];
+        let mut v = forks.clone();
+        assert!(prune(&mut v, now));
+        assert!(!prune(&mut v, now));
+        let ids = |v: &[Fork]| v.iter().map(|f| f.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&v), ["old-working", "old-waiting", "recent-done"]);
+        // Reading never prunes; the next write does.
+        write_to(&p, &forks).unwrap();
+        assert_eq!(load_from(&p).len(), 5);
+        add_at(&p, F1, P, "t", "/w", now).unwrap();
+        assert_eq!(
+            ids(&load_from(&p)),
+            ["old-working", "old-waiting", "recent-done", F1]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_and_lock_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let d = tmpdir("perm");
+        let p = d.join("kg/forks.json");
+        add_at(&p, F1, P, "t", "/w", from_ms(1)).unwrap();
+        assert_eq!((mode(p.parent().unwrap()), mode(&p)), (0o700, 0o600));
+        let l = lock(&p, LOCK_WAIT).unwrap();
+        assert_eq!(mode(&lock_path(&p)), 0o600);
+        drop(l);
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        remove_at(&p, F1).unwrap();
+        assert_eq!(mode(&p), 0o600);
+    }
+
+    #[test]
     fn output_shape_and_prompt() {
         let out = hook_output("SessionStart", "hi \"x\"\nnext");
         assert!(!out.contains('\n'), "one line");
         let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v, json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "hi \"x\"\nnext"}}));
+        assert_eq!(
+            v,
+            json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "hi \"x\"\nnext"}})
+        );
         let pr = fork_prompt(P, "  write tests  ");
         assert!(pr.starts_with("[King's Gambit fork] You are a fork of session parent00:"));
         assert!(pr.contains("Your task: write tests\n\nStay within this task."));

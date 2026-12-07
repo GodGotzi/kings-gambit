@@ -1,7 +1,8 @@
 # Installing King's Gambit (`kg`)
 
-`kg` is a single Rust binary. You need Rust 1.85 or newer (edition 2024), the `claude` CLI, and a
-terminal with truecolor and a font that has box-drawing glyphs.
+`kg` is a single Rust binary. To build it you need Rust 1.89 or newer (the `rust-version` in
+`Cargo.toml`); to run it, the `claude` CLI and a terminal with truecolor and a font that has
+box-drawing glyphs. From v0.2 on, prebuilt binaries and packages are available too (see below).
 
 | Platform | Status |
 |----------|--------|
@@ -9,11 +10,64 @@ terminal with truecolor and a font that has box-drawing glyphs.
 | macOS | Should build and run (all dependencies are cross-platform). Untested by the author. Desktop notifications do **not** work yet. |
 | Windows | Native build: not supported yet (see below). Use WSL2, which behaves like Linux. |
 
+## Prebuilt binaries (from v0.2)
+
+> Available once v0.2.0 is tagged. Until then, build from source (see the platform sections below).
+
+Every tagged release on [GitHub Releases](https://github.com/GodGotzi/kings-gambit/releases) has
+tarballs for:
+
+| Target | Platform |
+|--------|----------|
+| `x86_64-unknown-linux-gnu` | Linux x86_64 (glibc 2.35 or newer) |
+| `aarch64-unknown-linux-gnu` | Linux ARM64 (glibc 2.35 or newer) |
+| `x86_64-apple-darwin` | macOS Intel |
+| `aarch64-apple-darwin` | macOS Apple Silicon |
+
+Each `kg-<version>-<target>.tar.gz` contains `kg`, `README.md` and `LICENSE`; `SHA256SUMS` lists
+the checksums.
+
+```sh
+version=0.2.0
+target=x86_64-unknown-linux-gnu          # pick yours from the table
+base=https://github.com/GodGotzi/kings-gambit/releases/download/v$version
+curl -LO "$base/kg-$version-$target.tar.gz"
+curl -LO "$base/SHA256SUMS"
+sha256sum --ignore-missing -c SHA256SUMS  # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
+tar xzf "kg-$version-$target.tar.gz"
+install -Dm755 "kg-$version-$target/kg" ~/.local/bin/kg
+```
+
+On macOS the binary is not notarized; if Gatekeeper blocks it, run
+`xattr -d com.apple.quarantine ~/.local/bin/kg` (or use Homebrew, below).
+
+### Arch Linux / CachyOS (AUR)
+
+> The AUR package is published together with v0.2. The PKGBUILD lives in
+> [`packaging/aur/kings-gambit-git`](../packaging/aur/kings-gambit-git/PKGBUILD).
+
+```sh
+paru -S kings-gambit-git      # or: yay -S kings-gambit-git
+```
+
+`kings-gambit-git` builds the latest `main` with cargo and installs `/usr/bin/kg`. Optional:
+`libnotify` for desktop notifications. Claude Code itself is not in the official repos; install it
+from the AUR or with npm.
+
+### Homebrew (macOS and Linux)
+
+> Available once v0.2.0 is tagged and the tap `GodGotzi/homebrew-tap` is published. The formula
+> template is [`packaging/homebrew/kg.rb`](../packaging/homebrew/kg.rb).
+
+```sh
+brew install GodGotzi/tap/kg
+```
+
 ## Linux
 
 ### 1. Install Rust
 
-Pick one. A distro package is fine as long as it is recent enough (`rustc --version` >= 1.85).
+Pick one. A distro package is fine as long as it is recent enough (`rustc --version` >= 1.89).
 
 ```sh
 # Arch / CachyOS

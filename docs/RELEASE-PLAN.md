@@ -88,15 +88,15 @@ notifications; native Windows does not compile (see [install.md](install.md)).
 
 ### v0.2: Stable on Linux and macOS
 
-- [ ] CI (fmt, clippy, test) on Linux and macOS
-- [ ] macOS notifications (`osascript`)
-- [ ] `CLAUDE_CONFIG_DIR` respected everywhere
-- [ ] events.jsonl: 0600 permissions and size cap / rotation
-- [ ] Crash log and panic hook that restores the terminal
-- [ ] CHANGELOG.md, `rust-version` in Cargo.toml
-- [ ] Tag-triggered GitHub Release with Linux and macOS binaries and checksums
-- [ ] AUR `-git` package
-- [ ] Findings from beta testers triaged (see below)
+- [x] CI (fmt, clippy, test) on Linux and macOS
+- [x] macOS notifications (`terminal-notifier` / `osascript`), written but **not yet tested on a Mac**
+- [x] `CLAUDE_CONFIG_DIR` respected everywhere
+- [x] events.jsonl: 0600 permissions and size cap / rotation
+- [x] Crash log and panic hook that restores the terminal
+- [x] CHANGELOG.md, `rust-version` in Cargo.toml
+- [x] Tag-triggered GitHub Release with Linux and macOS binaries and checksums
+- [x] AUR `-git` package
+- [x] Findings from beta testers triaged (see below)
 
 ### v0.3: Windows and quality
 

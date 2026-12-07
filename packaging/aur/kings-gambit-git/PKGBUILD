@@ -1,0 +1,64 @@
+# Maintainer: GodGotzi <https://github.com/GodGotzi>
+#
+# After editing, regenerate the metadata: makepkg --printsrcinfo > .SRCINFO
+
+pkgname=kings-gambit-git
+_pkgname=kings-gambit
+pkgver=0.1.0.r4.g4f02837
+pkgrel=1
+pkgdesc="Terminal harness to command many Claude Code agents and watch their subagents (binary: kg)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/GodGotzi/kings-gambit"
+license=('GPL-3.0-or-later')
+depends=('gcc-libs' 'glibc')
+makedepends=('cargo' 'git')
+# claude-code (the `claude` CLI) is required at runtime but is not in the official repos;
+# install it from the AUR (claude-code) or via npm. It is not listed so the package stays buildable.
+optdepends=('libnotify: desktop notifications (notify-send)'
+            'hyprland: focus kg when a notification is clicked')
+provides=("${_pkgname}")
+conflicts=("${_pkgname}")
+options=('!lto')
+source=("${_pkgname}::git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "${_pkgname}"
+  if git describe --long --tags --match 'v*' >/dev/null 2>&1; then
+    # e.g. v0.2.0-5-gabc1234 -> 0.2.0.r5.gabc1234
+    git describe --long --tags --match 'v*' | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+  else
+    # No release tag yet: Cargo.toml version + commit count + short hash.
+    printf '%s.r%s.g%s' \
+      "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)" \
+      "$(git rev-list --count HEAD)" \
+      "$(git rev-parse --short=7 HEAD)"
+  fi
+}
+
+prepare() {
+  cd "${_pkgname}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${_pkgname}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "${_pkgname}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo test --frozen
+}
+
+package() {
+  cd "${_pkgname}"
+  install -Dm755 target/release/kg "${pkgdir}/usr/bin/kg"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+  install -Dm644 docs/install.md "${pkgdir}/usr/share/doc/${pkgname}/install.md"
+}

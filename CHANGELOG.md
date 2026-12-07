@@ -1,0 +1,82 @@
+# Changelog
+
+All notable changes to King's Gambit (`kg`) are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+Work in progress for v0.2 ("stable on Linux and macOS"), see
+[docs/RELEASE-PLAN.md](docs/RELEASE-PLAN.md).
+
+### Added
+
+- Hot upgrade: restart into a newly installed `kg` binary without stopping the Claude sessions
+  running inside it.
+- Desktop notifications on macOS (`terminal-notifier` or `osascript`). Written and unit-tested on
+  Linux only; not yet run on a Mac.
+- Subagent outcome: `ok`, `failed` or `killed` instead of a plain `done`, shown as a red ✗ in the
+  list, in `kg ls --json` and `kg result --json`, via `kg ls --state failed`, and as exit code 3 of
+  `kg wait`.
+- Search box (`/`) in the TUI, and a clickable "needs input" chip (`!`) that jumps to the next
+  session waiting for you.
+- Crash log at `~/.local/state/kg/crash.log` when the TUI panics.
+- Subagent live activity next to working subagents, and a minimum-size screen for tiny terminals.
+- CI on GitHub Actions: rustfmt, clippy and tests on Linux and macOS, an MSRV check, and a
+  non-blocking Windows `cargo check`.
+- Tag-triggered release workflow: prebuilt `kg` binaries for Linux (x86_64, aarch64) and macOS
+  (x86_64, aarch64) with a `SHA256SUMS` file, attached to a GitHub Release.
+- Packaging templates: AUR `kings-gambit-git` PKGBUILD and a Homebrew formula for a tap.
+- This changelog.
+
+### Security
+
+- The state directory is created `0700` and `events.jsonl`, `forks.json` and the notification
+  files `0600`; appends and rotation of the event log are serialised with `flock`, so concurrent
+  hooks cannot lose events.
+
+### Fixed
+
+- `CLAUDE_CONFIG_DIR` is honoured by session discovery, not only by `kg hooks`.
+- Closing a fork removes it from the fork registry; old finished forks are pruned after 7 days.
+
+### Changed
+
+- `Cargo.toml` declares `rust-version = "1.89"` (minimum supported Rust version), plus `readme`,
+  `keywords` and `categories`.
+
+## [0.1.0] - 2026-12-07
+
+First public version. Linux is supported; macOS builds and runs without desktop notifications;
+native Windows does not compile yet (use WSL2).
+
+### Added
+
+- Terminal UI (Rust + ratatui) listing every Claude Code session and its subagents as a tree with
+  live states: `working`, `needs input`, `idle`, `done`, `inactive`.
+- Live transcript view for each session and subagent: text, thinking, tool calls and results,
+  with expandable tool output. Transcripts under `~/.claude/projects` are read strictly read-only.
+- Embedded terminals: start new Claude sessions or resume existing ones inside `kg` on
+  pseudo-terminals, no tmux needed. `Ctrl+Q` / `F12` returns to the board.
+- Full mouse support (click, double-click, wheel, tabs, footer buttons) and mouse forwarding to
+  child applications that request it.
+- Forks: `f` starts a copy of a session with its full context (`claude --resume --fork-session`),
+  nested under its parent; `b` sends a fork's result back to the main session. With hooks, the
+  main session is told about its forks.
+- Claude Code hooks: `kg hooks install|uninstall|status` registers `kg hook` in `settings.json`
+  (backup first, atomic, idempotent, keeps other hooks). Hook events give exact, instant states and
+  Claude's message for sessions that need input.
+- Desktop notifications via `notify-send` when a session needs input; clicking one focuses `kg` on
+  Hyprland and selects the session. `KG_NOTIFY=0` / `KG_NOTIFY_STOP=1`.
+- CLI for humans and agents: `kg ls [--json] [--flat] [--state] [--session ID|self] [--match]`,
+  `kg tail <id> [-f] [--json]`, `kg wait`, `kg result`; `--hours` history window (`0` = no limit),
+  `-C/--dir`, and pass-through arguments after `--`.
+- UX from beta testing: minimum-size screen, responsive header, ellipsized rows, stable list order,
+  recently finished subagents stay visible, live activity per subagent, folded rows for finished
+  subagents and long-idle sessions.
+- Crash log and `CLAUDE_CONFIG_DIR` support for `kg hooks`.
+- Documentation: README, `docs/install.md`, `docs/claude-integration.md`, `docs/RELEASE-PLAN.md`.
+
+[Unreleased]: https://github.com/GodGotzi/kings-gambit/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/GodGotzi/kings-gambit/releases/tag/v0.1.0

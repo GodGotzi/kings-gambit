@@ -81,7 +81,9 @@ pub fn state_dir() -> PathBuf {
 fn state_dir_from(xdg: Option<OsString>, home: Option<PathBuf>) -> PathBuf {
     match xdg.filter(|x| !x.is_empty() && Path::new(x).is_absolute()) {
         Some(x) => PathBuf::from(x).join("kg"),
-        None => home.unwrap_or_else(std::env::temp_dir).join(".local/state/kg"),
+        None => home
+            .unwrap_or_else(std::env::temp_dir)
+            .join(".local/state/kg"),
     }
 }
 
@@ -101,7 +103,10 @@ fn settings_path_from(cfg: Option<OsString>, home: Option<PathBuf>) -> PathBuf {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------- kg hook
@@ -113,13 +118,19 @@ fn now_ms() -> u64 {
 /// told about its forks.
 pub fn run_hook() -> Result<()> {
     let input = read_stdin_capped();
-    let Some(ev) = record(&events_path(), &input, now_ms()) else { return Ok(()) };
+    let Some(ev) = record(&events_path(), &input, now_ms()) else {
+        return Ok(());
+    };
     // notify/forks must never take the hook down or write to stderr.
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let _ = std::panic::catch_unwind(|| crate::notify::on_event(&ev));
     let out = std::panic::catch_unwind(|| {
-        let last = if ev.event == "Stop" { input_str(&input, "last_assistant_message") } else { None };
+        let last = if ev.event == "Stop" {
+            input_str(&input, "last_assistant_message")
+        } else {
+            None
+        };
         crate::forks::on_hook_event(&ev, last.as_deref())
     });
     std::panic::set_hook(prev);
@@ -179,7 +190,12 @@ fn log_line(input: &[u8], ts_ms: u64) -> Option<String> {
         // top-level string fields, which Claude Code emits before the bulky ones.
         Err(_) => salvage(input),
     };
-    let s = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let s = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
     let event = s("hook_event_name")?;
     let mut message = s("message");
     if message.is_none() {
@@ -197,7 +213,10 @@ fn log_line(input: &[u8], ts_ms: u64) -> Option<String> {
     let mut m = Map::new();
     m.insert("ts_ms".into(), json!(ts_ms));
     m.insert("event".into(), json!(event));
-    m.insert("session_id".into(), json!(s("session_id").unwrap_or_default()));
+    m.insert(
+        "session_id".into(),
+        json!(s("session_id").unwrap_or_default()),
+    );
     let mut put = |k: &str, val: Option<String>| {
         if let Some(val) = val {
             m.insert(k.into(), Value::String(val));
@@ -257,25 +276,61 @@ fn salvage(input: &[u8]) -> Value {
 }
 
 /// Append one line with a single write (O_APPEND makes it atomic for small lines).
+///
+/// Rotation safety (unix): the appender holds a shared `flock` on the log
+/// while writing, and the rotator holds an exclusive one while it copies the
+/// tail and renames. An appender that opened the old file before a rotation
+/// notices (inode changed) once it gets its lock and reopens, so no line is
+/// written into the replaced file. The shared lock is uncontended except
+/// during a rotation, so it costs one syscall.
 fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+        ensure_private_dir(dir)?;
     }
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
     let mut buf = Vec::with_capacity(line.len() + 1);
     buf.extend_from_slice(line.as_bytes());
     buf.push(b'\n');
-    f.write_all(&buf)
+    #[cfg(unix)]
+    {
+        let deadline = std::time::Instant::now() + APPEND_LOCK_WAIT;
+        loop {
+            let mut f = open_private(OpenOptions::new().create(true).append(true), path)?;
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            // On timeout (rotation stuck, locks unsupported) write anyway.
+            if lock_bounded(&f, false, left) && !same_file(&f, path) {
+                continue; // rotated while we waited; reopen the new file
+            }
+            return f.write_all(&buf); // lock released when `f` drops
+        }
+    }
+    #[cfg(not(unix))]
+    open_private(OpenOptions::new().create(true).append(true), path)?.write_all(&buf)
 }
+
+const APPEND_LOCK_WAIT: Duration = Duration::from_secs(1);
+const ROTATE_LOCK_WAIT: Duration = Duration::from_millis(500);
 
 /// If the log exceeds `max` bytes, keep only the last ~`keep` bytes of whole
 /// lines (temp file + rename, so readers see either the old or the new file).
+/// Only this path takes the exclusive lock; see `append_line`.
 fn rotate_if_needed(path: &Path, max: u64, keep: u64) -> std::io::Result<bool> {
     if fs::metadata(path)?.len() <= max {
         return Ok(false);
     }
-    let data = fs::read(path)?;
-    let start = data.len().saturating_sub(keep as usize);
+    let mut f = File::open(path)?;
+    #[cfg(unix)]
+    if !lock_bounded(&f, true, ROTATE_LOCK_WAIT) || !same_file(&f, path) {
+        // Another process is rotating (or just did); leave it to them.
+        return Ok(false);
+    }
+    let mut data = Vec::new();
+    f.read_to_end(&mut data)?;
+    if data.len() as u64 <= max {
+        return Ok(false);
+    }
+    let start = data
+        .len()
+        .saturating_sub(usize::try_from(keep).unwrap_or(usize::MAX));
     let start = if start == 0 {
         0
     } else {
@@ -284,13 +339,131 @@ fn rotate_if_needed(path: &Path, max: u64, keep: u64) -> std::io::Result<bool> {
             None => data.len(),
         }
     };
-    let tmp = path.with_extension(format!("jsonl.tmp{}", std::process::id()));
-    fs::write(&tmp, &data[start..])?;
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+    write_private(path, &data[start..])?;
+    Ok(true) // exclusive lock on the old file released when `f` drops
+}
+
+// ---------------------------------------------------------------- private files
+
+/// Create `dir` (and missing parents) and restrict it to the owner (0700 on
+/// unix; an existing dir with looser permissions is tightened). Only `dir`
+/// itself is changed, never its parents.
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        match fs::metadata(dir) {
+            Ok(m) if m.is_dir() => {
+                if m.permissions().mode() & 0o777 != 0o700 {
+                    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+                }
+                Ok(())
+            }
+            _ => {
+                if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                match fs::DirBuilder::new().mode(0o700).create(dir) {
+                    Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+                    _ => Ok(()),
+                }
+            }
+        }
     }
-    Ok(true)
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
+/// Open with `opts`, creating the file as 0600 on unix and tightening the
+/// permissions of an existing file that is more open than that.
+pub fn open_private(opts: &mut OpenOptions, path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(0o600);
+        let f = opts.open(path)?;
+        if let Ok(m) = f.metadata()
+            && m.permissions().mode() & 0o777 != 0o600
+        {
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        Ok(f)
+    }
+    #[cfg(not(unix))]
+    {
+        opts.open(path)
+    }
+}
+
+/// Atomically replace `path` with `data` (0600 temp file in the same dir +
+/// rename; the dir is created 0700). Readers see the old or the new file.
+pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    ensure_private_dir(dir)?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(
+        ".{name}.tmp{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let res = (|| {
+        let mut f = open_private(
+            OpenOptions::new().write(true).create(true).truncate(true),
+            &tmp,
+        )?;
+        f.write_all(data)?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Take an advisory `flock` on `f` (exclusive or shared), retrying for up to
+/// `wait`. False on timeout or if locking is unsupported.
+#[cfg(unix)]
+fn lock_bounded(f: &File, exclusive: bool, wait: Duration) -> bool {
+    let start = std::time::Instant::now();
+    let mut pause = Duration::from_millis(1);
+    loop {
+        let r = if exclusive {
+            f.try_lock()
+        } else {
+            f.try_lock_shared()
+        };
+        match r {
+            Ok(()) => return true,
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(_)) => return false,
+        }
+        if start.elapsed() >= wait {
+            return false;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+}
+
+/// True if the open file `f` is still the file at `path` (not renamed over).
+#[cfg(unix)]
+fn same_file(f: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (f.metadata(), fs::metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------- reading
@@ -339,14 +512,23 @@ impl EventLog {
 
     /// Reader for an explicit log file (tests, alternative locations).
     pub fn with_path(path: PathBuf) -> Self {
-        EventLog { path, offset: 0, partial: Vec::new(), ino: None }
+        EventLog {
+            path,
+            offset: 0,
+            partial: Vec::new(),
+            ino: None,
+        }
     }
 
     /// Events appended since the last call (all existing ones on first call).
     /// If the file was rotated or truncated, reading restarts from the top.
     pub fn poll(&mut self) -> Vec<HookEvent> {
-        let Ok(mut f) = File::open(&self.path) else { return Vec::new() };
-        let Ok(meta) = f.metadata() else { return Vec::new() };
+        let Ok(mut f) = File::open(&self.path) else {
+            return Vec::new();
+        };
+        let Ok(meta) = f.metadata() else {
+            return Vec::new();
+        };
         let ino = file_id(&meta);
         if meta.len() < self.offset || (ino.is_some() && self.ino.is_some() && ino != self.ino) {
             self.offset = 0;
@@ -360,7 +542,9 @@ impl EventLog {
             return Vec::new();
         }
         let mut buf = Vec::new();
-        let Ok(n) = f.read_to_end(&mut buf) else { return Vec::new() };
+        let Ok(n) = f.read_to_end(&mut buf) else {
+            return Vec::new();
+        };
         self.offset += n as u64;
         self.partial.extend_from_slice(&buf);
         let Some(last_nl) = self.partial.iter().rposition(|&b| b == b'\n') else {
@@ -397,8 +581,12 @@ fn transition(ev: &HookEvent) -> Option<HookState> {
         "PermissionRequest" => Some(NeedsInput),
         "Notification" => match ev.notification_type.as_deref() {
             Some(
-                "auth_success" | "auth_storage_failure" | "elicitation_complete"
-                | "elicitation_response" | "agent_completed" | "plugin_notification",
+                "auth_success"
+                | "auth_storage_failure"
+                | "elicitation_complete"
+                | "elicitation_response"
+                | "agent_completed"
+                | "plugin_notification",
             ) => None,
             Some("quota_auto_resume_fired") => Some(Working),
             Some("quota_auto_resume_disabled") => Some(Idle),
@@ -421,14 +609,19 @@ fn transition(ev: &HookEvent) -> Option<HookState> {
 
 /// Fold an event into per-session state: session_id -> (state, when, message).
 /// Events older than the stored one for the same session are ignored.
-pub fn apply(states: &mut HashMap<String, (HookState, SystemTime, Option<String>)>, ev: &HookEvent) {
+pub fn apply(
+    states: &mut HashMap<String, (HookState, SystemTime, Option<String>)>,
+    ev: &HookEvent,
+) {
     if ev.session_id.is_empty() {
         return;
     }
     let new = match transition(ev) {
         Some(s) => s,
         // "compact" with no prior state: the session exists and is busy.
-        None if ev.event == "SessionStart" && !states.contains_key(&ev.session_id) => HookState::Working,
+        None if ev.event == "SessionStart" && !states.contains_key(&ev.session_id) => {
+            HookState::Working
+        }
         None => return,
     };
     if let Some((_, ts, _)) = states.get(&ev.session_id)
@@ -452,14 +645,21 @@ fn hook_command(kg_bin: &Path) -> String {
 
 fn shell_quote(s: &str) -> String {
     let safe = !s.is_empty()
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || "_-./+:,@%=".contains(c));
-    if safe { s.to_owned() } else { format!("'{}'", s.replace('\'', r"'\''")) }
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./+:,@%=".contains(c));
+    if safe {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
 }
 
 /// True for a hook command that runs `<…/kg> hook` (also matches `bin_name`,
 /// the file name of the binary being installed).
 fn is_kg_command(cmd: &str, bin_name: &str) -> bool {
-    let Some(prog) = cmd.trim().strip_suffix(" hook") else { return false };
+    let Some(prog) = cmd.trim().strip_suffix(" hook") else {
+        return false;
+    };
     let prog = prog.trim();
     let prog = if prog.len() >= 2 && prog.starts_with('\'') && prog.ends_with('\'') {
         prog[1..prog.len() - 1].replace(r"'\''", "'")
@@ -475,8 +675,12 @@ fn is_kg_command(cmd: &str, bin_name: &str) -> bool {
 }
 
 fn is_kg_hook(h: &Value, bin_name: &str) -> bool {
-    h.get("type").and_then(Value::as_str).is_none_or(|t| t == "command")
-        && h.get("command").and_then(Value::as_str).is_some_and(|c| is_kg_command(c, bin_name))
+    h.get("type")
+        .and_then(Value::as_str)
+        .is_none_or(|t| t == "command")
+        && h.get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| is_kg_command(c, bin_name))
 }
 
 fn load_settings(path: &Path) -> Result<Option<Value>> {
@@ -500,7 +704,9 @@ fn load_settings(path: &Path) -> Result<Option<Value>> {
 /// target, not the link.
 fn real_path(path: &Path) -> PathBuf {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => fs::canonicalize(path).unwrap_or_else(|_| path.to_owned()),
+        Ok(m) if m.file_type().is_symlink() => {
+            fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+        }
         _ => path.to_owned(),
     }
 }
@@ -512,7 +718,10 @@ fn write_settings(path: &Path, v: &Value) -> Result<()> {
     }
     let mut text = serde_json::to_string_pretty(v)?;
     text.push('\n');
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.kg-tmp{}", std::process::id()));
     let res = (|| -> Result<()> {
         let mut f = File::create(&tmp)?;
@@ -541,7 +750,9 @@ fn backup_path(path: &Path) -> PathBuf {
 fn strip_kg(groups: &mut Vec<Value>, bin_name: &str) -> bool {
     let mut changed = false;
     groups.retain_mut(|g| {
-        let Some(hooks) = g.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
+        let Some(hooks) = g.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
         let before = hooks.len();
         hooks.retain(|h| !is_kg_hook(h, bin_name));
         if hooks.len() == before {
@@ -569,12 +780,19 @@ pub fn install(settings: &Path, kg_bin: &Path) -> Result<bool> {
     let orig = load_settings(settings)?;
     let mut root = orig.clone().unwrap_or_else(|| json!({}));
     let cmd = hook_command(kg_bin);
-    let bin_name = kg_bin.file_name().and_then(|n| n.to_str()).unwrap_or("kg").to_owned();
+    let bin_name = kg_bin
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("kg")
+        .to_owned();
 
     let obj = root.as_object_mut().expect("checked object");
     let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
     let Some(hooks) = hooks.as_object_mut() else {
-        bail!("\"hooks\" in {} is not an object; not modifying it", settings.display());
+        bail!(
+            "\"hooks\" in {} is not an object; not modifying it",
+            settings.display()
+        );
     };
     // Drop kg entries from events kg no longer uses.
     let names: Vec<String> = hooks.keys().cloned().collect();
@@ -593,7 +811,10 @@ pub fn install(settings: &Path, kg_bin: &Path) -> Result<bool> {
         let want = desired_group(*matcher, &cmd);
         let groups = hooks.entry(*event).or_insert_with(|| json!([]));
         let Some(groups) = groups.as_array_mut() else {
-            bail!("hooks.{event} in {} is not an array; not modifying it", settings.display());
+            bail!(
+                "hooks.{event} in {} is not an array; not modifying it",
+                settings.display()
+            );
         };
         let kg_groups: Vec<&Value> = groups
             .iter()
@@ -624,9 +845,13 @@ pub fn install(settings: &Path, kg_bin: &Path) -> Result<bool> {
 
 /// Remove only kg's hooks. Returns true if the file changed.
 pub fn uninstall(settings: &Path) -> Result<bool> {
-    let Some(mut root) = load_settings(settings)? else { return Ok(false) };
+    let Some(mut root) = load_settings(settings)? else {
+        return Ok(false);
+    };
     let obj = root.as_object_mut().expect("checked object");
-    let Some(hooks) = obj.get_mut("hooks").and_then(Value::as_object_mut) else { return Ok(false) };
+    let Some(hooks) = obj.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return Ok(false);
+    };
     let mut changed = false;
     let names: Vec<String> = hooks.keys().cloned().collect();
     for name in names {
@@ -650,7 +875,9 @@ pub fn uninstall(settings: &Path) -> Result<bool> {
 }
 
 pub fn is_installed(settings: &Path) -> bool {
-    let Ok(Some(root)) = load_settings(settings) else { return false };
+    let Ok(Some(root)) = load_settings(settings) else {
+        return false;
+    };
     ["Notification", "Stop"].iter().all(|event| {
         root.get("hooks")
             .and_then(|h| h.get(*event))
@@ -690,7 +917,9 @@ mod tests {
     }
 
     fn kg_count(v: &Value) -> usize {
-        let Some(h) = v.get("hooks").and_then(Value::as_object) else { return 0 };
+        let Some(h) = v.get("hooks").and_then(Value::as_object) else {
+            return 0;
+        };
         h.values()
             .flat_map(|gs| gs.as_array().unwrap())
             .flat_map(|g| g["hooks"].as_array().unwrap())
@@ -702,11 +931,26 @@ mod tests {
 
     #[test]
     fn paths() {
-        assert_eq!(state_dir_from(Some("/x/state".into()), Some("/h".into())), PathBuf::from("/x/state/kg"));
-        assert_eq!(state_dir_from(None, Some("/h".into())), PathBuf::from("/h/.local/state/kg"));
-        assert_eq!(state_dir_from(Some("".into()), Some("/h".into())), PathBuf::from("/h/.local/state/kg"));
-        assert_eq!(settings_path_from(Some("/c".into()), Some("/h".into())), PathBuf::from("/c/settings.json"));
-        assert_eq!(settings_path_from(None, Some("/h".into())), PathBuf::from("/h/.claude/settings.json"));
+        assert_eq!(
+            state_dir_from(Some("/x/state".into()), Some("/h".into())),
+            PathBuf::from("/x/state/kg")
+        );
+        assert_eq!(
+            state_dir_from(None, Some("/h".into())),
+            PathBuf::from("/h/.local/state/kg")
+        );
+        assert_eq!(
+            state_dir_from(Some("".into()), Some("/h".into())),
+            PathBuf::from("/h/.local/state/kg")
+        );
+        assert_eq!(
+            settings_path_from(Some("/c".into()), Some("/h".into())),
+            PathBuf::from("/c/settings.json")
+        );
+        assert_eq!(
+            settings_path_from(None, Some("/h".into())),
+            PathBuf::from("/h/.claude/settings.json")
+        );
     }
 
     #[test]
@@ -719,7 +963,10 @@ mod tests {
         assert_eq!(kg_count(&v), EVENTS.len());
         assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "*");
         assert!(v["hooks"]["Stop"][0].get("matcher").is_none());
-        assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "/opt/kg/bin/kg hook");
+        assert_eq!(
+            v["hooks"]["Stop"][0]["hooks"][0]["command"],
+            "/opt/kg/bin/kg hook"
+        );
         assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["timeout"], 5);
         assert!(is_installed(&p));
         assert!(!backup_path(&p).exists(), "nothing to back up");
@@ -758,13 +1005,19 @@ mod tests {
         assert_eq!(v["permissions"]["allow"][0], "Bash(ls:*)");
         assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "say done");
         assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "Bash");
-        assert_eq!(v["hooks"]["PreCompact"][0]["hooks"][0]["command"], "echo hi");
+        assert_eq!(
+            v["hooks"]["PreCompact"][0]["hooks"][0]["command"],
+            "echo hi"
+        );
         assert_eq!(v["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(kg_count(&v), EVENTS.len());
         assert_eq!(read_json(&backup_path(&p)), user_settings());
 
         let before = fs::read_to_string(&p).unwrap();
-        assert!(!install(&p, Path::new(BIN)).unwrap(), "second install is a no-op");
+        assert!(
+            !install(&p, Path::new(BIN)).unwrap(),
+            "second install is a no-op"
+        );
         assert_eq!(fs::read_to_string(&p).unwrap(), before);
         assert_eq!(kg_count(&read_json(&p)), EVENTS.len());
     }
@@ -776,7 +1029,10 @@ mod tests {
         assert!(install(&p, Path::new("/old/place/kg")).unwrap());
         // A stray duplicate and an entry on an event kg no longer uses.
         let mut v = read_json(&p);
-        v["hooks"]["Stop"].as_array_mut().unwrap().push(desired_group(None, "/old/place/kg hook"));
+        v["hooks"]["Stop"]
+            .as_array_mut()
+            .unwrap()
+            .push(desired_group(None, "/old/place/kg hook"));
         v["hooks"]["PreCompact"] = json!([desired_group(None, "'/x y/kg' hook")]);
         fs::write(&p, serde_json::to_string(&v).unwrap()).unwrap();
 
@@ -784,7 +1040,10 @@ mod tests {
         let v = read_json(&p);
         assert_eq!(kg_count(&v), EVENTS.len());
         assert!(v["hooks"].get("PreCompact").is_none());
-        assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "'/new dir/kg' hook");
+        assert_eq!(
+            v["hooks"]["Stop"][0]["hooks"][0]["command"],
+            "'/new dir/kg' hook"
+        );
         assert!(!install(&p, Path::new("/new dir/kg")).unwrap());
     }
 
@@ -853,18 +1112,33 @@ mod tests {
 
         let ev = record(&p, &hook_input("Notification", "s1", json!({"message": "Claude needs your permission to use Bash", "notification_type": "permission_prompt"})), 1000).unwrap();
         assert_eq!(ev.notification_type.as_deref(), Some("permission_prompt"));
-        record(&p, &hook_input("PreToolUse", "s1", json!({"tool_name": "Bash", "tool_input": {"command": "ls"}})), 1001);
+        record(
+            &p,
+            &hook_input(
+                "PreToolUse",
+                "s1",
+                json!({"tool_name": "Bash", "tool_input": {"command": "ls"}}),
+            ),
+            1001,
+        );
         assert!(record(&p, b"not json", 1002).is_none());
         assert!(record(&p, br#"{"session_id":"x"}"#, 1002).is_none());
 
         let line = fs::read_to_string(&p).unwrap();
         assert_eq!(line.lines().count(), 2);
-        assert!(!line.contains("null") && !line.contains("permission_mode") && !line.contains("tool_input"));
+        assert!(
+            !line.contains("null")
+                && !line.contains("permission_mode")
+                && !line.contains("tool_input")
+        );
 
         let evs = log.poll();
         assert_eq!(evs.len(), 2);
         assert_eq!(evs[0].event, "Notification");
-        assert_eq!(evs[0].message.as_deref(), Some("Claude needs your permission to use Bash"));
+        assert_eq!(
+            evs[0].message.as_deref(),
+            Some("Claude needs your permission to use Bash")
+        );
         assert_eq!(evs[0].ts, UNIX_EPOCH + Duration::from_millis(1000));
         assert_eq!(evs[1].tool_name.as_deref(), Some("Bash"));
         assert_eq!(evs[1].cwd.as_deref(), Some("/w"));
@@ -880,7 +1154,11 @@ mod tests {
         assert_eq!(evs[0].event, "Stop");
 
         // Truncation/rotation: start over from the top.
-        fs::write(&p, "{\"ts_ms\":9,\"event\":\"SessionEnd\",\"session_id\":\"s1\"}\n").unwrap();
+        fs::write(
+            &p,
+            "{\"ts_ms\":9,\"event\":\"SessionEnd\",\"session_id\":\"s1\"}\n",
+        )
+        .unwrap();
         let evs = log.poll();
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].event, "SessionEnd");
@@ -890,31 +1168,80 @@ mod tests {
     fn synthesized_messages_and_salvage() {
         let d = tmpdir("synth");
         let p = d.join("events.jsonl");
-        let e = record(&p, &hook_input("PermissionRequest", "s", json!({"tool_name": "Edit"})), 1).unwrap();
-        assert_eq!(e.message.as_deref(), Some("Claude needs your permission to use Edit"));
-        let e = record(&p, &hook_input("SessionStart", "s", json!({"source": "resume"})), 2).unwrap();
+        let e = record(
+            &p,
+            &hook_input("PermissionRequest", "s", json!({"tool_name": "Edit"})),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            e.message.as_deref(),
+            Some("Claude needs your permission to use Edit")
+        );
+        let e = record(
+            &p,
+            &hook_input("SessionStart", "s", json!({"source": "resume"})),
+            2,
+        )
+        .unwrap();
         assert_eq!(e.message.as_deref(), Some("resume"));
-        let e = record(&p, &hook_input("SubagentStop", "s", json!({"agent_id": "a1", "agent_type": "Explore", "last_assistant_message": "x"})), 3).unwrap();
+        let e = record(
+            &p,
+            &hook_input(
+                "SubagentStop",
+                "s",
+                json!({"agent_id": "a1", "agent_type": "Explore", "last_assistant_message": "x"}),
+            ),
+            3,
+        )
+        .unwrap();
         assert_eq!(e.agent_id.as_deref(), Some("a1"));
         assert_eq!(e.message, None);
 
         // Truncated input (huge tool_response cut at the stdin cap).
-        let mut big = hook_input("PostToolUse", "s9", json!({"tool_name": "Read", "tool_response": "x".repeat(5000)}));
+        let mut big = hook_input(
+            "PostToolUse",
+            "s9",
+            json!({"tool_name": "Read", "tool_response": "x".repeat(5000)}),
+        );
         big.truncate(big.len() - 100);
         let e = record(&p, &big, 4).unwrap();
-        assert_eq!((e.event.as_str(), e.session_id.as_str()), ("PostToolUse", "s9"));
+        assert_eq!(
+            (e.event.as_str(), e.session_id.as_str()),
+            ("PostToolUse", "s9")
+        );
         assert_eq!(e.tool_name.as_deref(), Some("Read"));
     }
 
     #[test]
     fn input_str_reads_and_salvages() {
-        let full = hook_input("Stop", "s", json!({"last_assistant_message": "Done: fixed \"x\"", "stop_hook_active": false}));
-        assert_eq!(input_str(&full, "last_assistant_message").as_deref(), Some("Done: fixed \"x\""));
+        let full = hook_input(
+            "Stop",
+            "s",
+            json!({"last_assistant_message": "Done: fixed \"x\"", "stop_hook_active": false}),
+        );
+        assert_eq!(
+            input_str(&full, "last_assistant_message").as_deref(),
+            Some("Done: fixed \"x\"")
+        );
         assert_eq!(input_str(&full, "missing"), None);
-        let mut cut = hook_input("Stop", "s", json!({"last_assistant_message": "summary", "zz": "y".repeat(500)}));
+        let mut cut = hook_input(
+            "Stop",
+            "s",
+            json!({"last_assistant_message": "summary", "zz": "y".repeat(500)}),
+        );
         cut.truncate(cut.len() - 50);
-        assert_eq!(input_str(&cut, "last_assistant_message").as_deref(), Some("summary"));
-        assert_eq!(input_str(br#"{"last_assistant_message":""}"#, "last_assistant_message"), None);
+        assert_eq!(
+            input_str(&cut, "last_assistant_message").as_deref(),
+            Some("summary")
+        );
+        assert_eq!(
+            input_str(
+                br#"{"last_assistant_message":""}"#,
+                "last_assistant_message"
+            ),
+            None
+        );
     }
 
     #[test]
@@ -923,7 +1250,11 @@ mod tests {
         let p = d.join("events.jsonl");
         let mut log = EventLog::with_path(p.clone());
         for i in 0..200u64 {
-            append_line(&p, &format!(r#"{{"ts_ms":{i},"event":"PreToolUse","session_id":"s"}}"#)).unwrap();
+            append_line(
+                &p,
+                &format!(r#"{{"ts_ms":{i},"event":"PreToolUse","session_id":"s"}}"#),
+            )
+            .unwrap();
         }
         assert_eq!(log.poll().len(), 200);
         assert!(!rotate_if_needed(&p, 1 << 20, 1000).unwrap());
@@ -935,7 +1266,100 @@ mod tests {
         // The reader notices the replaced file and replays the kept tail.
         let evs = log.poll();
         assert_eq!(evs.len(), text.lines().count());
-        assert_eq!(evs.last().unwrap().ts, UNIX_EPOCH + Duration::from_millis(199));
+        assert_eq!(
+            evs.last().unwrap().ts,
+            UNIX_EPOCH + Duration::from_millis(199)
+        );
+        // Default caps: over 4 MiB shrinks to at most 1 MiB.
+        let big = format!("{}\n", "x".repeat(999));
+        fs::write(&p, big.repeat(4300)).unwrap();
+        assert!(rotate_if_needed(&p, ROTATE_AT, ROTATE_KEEP).unwrap());
+        let len = fs::metadata(&p).unwrap().len();
+        assert!(len <= ROTATE_KEEP && len > ROTATE_KEEP - 1000, "{len}");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "no temp files left");
+    }
+
+    #[cfg(unix)]
+    fn mode(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmpdir("perms");
+        let dir = d.join("kg");
+        let p = dir.join("events.jsonl");
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o751)).unwrap();
+        record(&p, &hook_input("Stop", "s", json!({})), 1).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&p), 0o600);
+        // Existing files/dirs with loose permissions are fixed on the next write.
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        record(&p, &hook_input("Stop", "s", json!({})), 2).unwrap();
+        assert_eq!((mode(&dir), mode(&p)), (0o700, 0o600));
+        // A rotated log stays private.
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(rotate_if_needed(&p, 10, 1 << 20).unwrap());
+        assert_eq!(mode(&p), 0o600);
+        // write_private: atomic replace, 0600.
+        let q = dir.join("x.json");
+        write_private(&q, b"one").unwrap();
+        write_private(&q, b"two").unwrap();
+        assert_eq!(fs::read_to_string(&q).unwrap(), "two");
+        assert_eq!(mode(&q), 0o600);
+        // The parent of the state dir is left alone.
+        assert_eq!(mode(&d), 0o751, "parent untouched");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn appends_during_rotation_are_not_lost() {
+        // keep = everything, so any missing line was lost to the race.
+        let d = tmpdir("race");
+        let p = d.join("events.jsonl");
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rot = {
+            let (p, done) = (p.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut n = 0;
+                while !done.load(Ordering::SeqCst) {
+                    if rotate_if_needed(&p, 0, u64::MAX).unwrap_or(false) {
+                        n += 1;
+                    }
+                }
+                n
+            })
+        };
+        let writers: Vec<_> = (0..4)
+            .map(|t| {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    for i in 0..300 {
+                        append_line(
+                            &p,
+                            &format!(r#"{{"ts_ms":{i},"event":"E{t}","session_id":"s"}}"#),
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::SeqCst);
+        let rotations = rot.join().unwrap();
+        assert!(rotations > 0, "rotation actually ran");
+        let text = fs::read_to_string(&p).unwrap();
+        let mut lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1200, "after {rotations} rotations");
+        lines.sort_unstable();
+        lines.dedup();
+        assert_eq!(lines.len(), 1200, "no duplicates");
     }
 
     fn ev(event: &str, sid: &str, ms: u64) -> HookEvent {
@@ -954,45 +1378,112 @@ mod tests {
     }
 
     fn notif(sid: &str, ms: u64, ty: &str, msg: &str) -> HookEvent {
-        HookEvent { message: Some(msg.into()), notification_type: Some(ty.into()), ..ev("Notification", sid, ms) }
+        HookEvent {
+            message: Some(msg.into()),
+            notification_type: Some(ty.into()),
+            ..ev("Notification", sid, ms)
+        }
     }
 
     #[test]
     fn state_transitions() {
         use HookState::*;
         let mut st = HashMap::new();
-        let get = |st: &HashMap<String, (HookState, SystemTime, Option<String>)>| st.get("a").cloned().unwrap();
+        let get = |st: &HashMap<String, (HookState, SystemTime, Option<String>)>| {
+            st.get("a").cloned().unwrap()
+        };
 
         apply(&mut st, &ev("SessionStart", "a", 1));
         assert_eq!(get(&st).0, Idle);
         apply(&mut st, &ev("UserPromptSubmit", "a", 2));
         assert_eq!(get(&st).0, Working);
         apply(&mut st, &ev("PreToolUse", "a", 3));
-        apply(&mut st, &notif("a", 4, "permission_prompt", "Claude needs your permission to use Bash"));
-        assert_eq!(get(&st), (NeedsInput, UNIX_EPOCH + Duration::from_millis(4), Some("Claude needs your permission to use Bash".into())));
+        apply(
+            &mut st,
+            &notif(
+                "a",
+                4,
+                "permission_prompt",
+                "Claude needs your permission to use Bash",
+            ),
+        );
+        assert_eq!(
+            get(&st),
+            (
+                NeedsInput,
+                UNIX_EPOCH + Duration::from_millis(4),
+                Some("Claude needs your permission to use Bash".into())
+            )
+        );
         apply(&mut st, &ev("PostToolUse", "a", 5));
-        assert_eq!(get(&st), (Working, UNIX_EPOCH + Duration::from_millis(5), None));
+        assert_eq!(
+            get(&st),
+            (Working, UNIX_EPOCH + Duration::from_millis(5), None)
+        );
         apply(&mut st, &ev("SubagentStart", "a", 6));
         apply(&mut st, &ev("SubagentStop", "a", 7));
         assert_eq!(get(&st).0, Working, "SubagentStop leaves the parent alone");
         apply(&mut st, &ev("Stop", "a", 8));
         assert_eq!(get(&st).0, Idle);
-        apply(&mut st, &notif("a", 9, "idle_prompt", "Claude is waiting for your input"));
+        apply(
+            &mut st,
+            &notif("a", 9, "idle_prompt", "Claude is waiting for your input"),
+        );
         assert_eq!(get(&st).0, NeedsInput);
         apply(&mut st, &notif("a", 10, "auth_success", "ok"));
-        assert_eq!(get(&st).0, NeedsInput, "informational notifications don't change state");
+        assert_eq!(
+            get(&st).0,
+            NeedsInput,
+            "informational notifications don't change state"
+        );
         apply(&mut st, &ev("UserPromptSubmit", "a", 11));
-        apply(&mut st, &HookEvent { message: Some("compact".into()), ..ev("SessionStart", "a", 12) });
-        assert_eq!(get(&st).0, Working, "auto-compaction mid-turn stays Working");
-        apply(&mut st, &HookEvent { tool_name: Some("Bash".into()), message: Some("Claude needs your permission to use Bash".into()), ..ev("PermissionRequest", "a", 13) });
+        apply(
+            &mut st,
+            &HookEvent {
+                message: Some("compact".into()),
+                ..ev("SessionStart", "a", 12)
+            },
+        );
+        assert_eq!(
+            get(&st).0,
+            Working,
+            "auto-compaction mid-turn stays Working"
+        );
+        apply(
+            &mut st,
+            &HookEvent {
+                tool_name: Some("Bash".into()),
+                message: Some("Claude needs your permission to use Bash".into()),
+                ..ev("PermissionRequest", "a", 13)
+            },
+        );
         assert_eq!(get(&st).0, NeedsInput);
         apply(&mut st, &ev("PreToolUse", "a", 14));
         assert_eq!(get(&st).0, Working);
-        apply(&mut st, &HookEvent { message: Some("API Error: Rate limit reached".into()), ..ev("StopFailure", "a", 15) });
-        assert_eq!(get(&st), (Idle, UNIX_EPOCH + Duration::from_millis(15), Some("API Error: Rate limit reached".into())));
+        apply(
+            &mut st,
+            &HookEvent {
+                message: Some("API Error: Rate limit reached".into()),
+                ..ev("StopFailure", "a", 15)
+            },
+        );
+        assert_eq!(
+            get(&st),
+            (
+                Idle,
+                UNIX_EPOCH + Duration::from_millis(15),
+                Some("API Error: Rate limit reached".into())
+            )
+        );
         apply(&mut st, &ev("SessionEnd", "a", 16));
         assert_eq!(get(&st).0, Ended);
-        apply(&mut st, &HookEvent { message: Some("resume".into()), ..ev("SessionStart", "a", 17) });
+        apply(
+            &mut st,
+            &HookEvent {
+                message: Some("resume".into()),
+                ..ev("SessionStart", "a", 17)
+            },
+        );
         assert_eq!(get(&st).0, Idle);
 
         // Empty session ids are ignored; sessions are independent.

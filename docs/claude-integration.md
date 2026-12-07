@@ -21,7 +21,7 @@ Filters (they apply to both the human and the `--json` output):
 
 | Flag                 | Keeps                                                                       |
 |----------------------|-----------------------------------------------------------------------------|
-| `--state S`          | Agents in state `working`, `needs-input`, `idle`, `done` or `inactive`; repeat or comma-separate |
+| `--state S`          | Agents in state `working`, `needs-input`, `idle`, `done` or `inactive`, or `failed` (done subagents whose outcome is `failed` or `killed`); repeat or comma-separate |
 | `--session ID`       | Only that session (id prefix, or `self`) and its subagents; looks back 30 days |
 | `--match TEXT`       | Case-insensitive substring of a session title, subagent description or agent type |
 | `--flat`             | One line per subagent, with its parent session id                           |
@@ -34,6 +34,7 @@ is a flat array of subagent objects, each with an extra `session_id` key.
 kg ls --session self --flat --state working,needs-input
 kg ls --state done --flat --json
 kg ls --match auth
+kg ls --session self --flat --state failed   # subagents that failed or were killed
 ```
 
 Example output:
@@ -54,6 +55,7 @@ Example output:
         "description": "find where tokens are verified",
         "model": "claude-sonnet-4-5",
         "state": "done",
+        "outcome": "ok",
         "last_active_secs_ago": 41,
         "transcript": "/home/me/.claude/projects/-home-me-code-myproj/3f6c1a52-9d0e-4b8e-a1f4-7c2b5e9d0a11/subagents/agent-a1b2c3d4e5f6.jsonl"
       }
@@ -73,6 +75,22 @@ Example output:
 | `idle`        | Finished its turn                                                      |
 | `done`        | Subagent reported completion                                           |
 | `inactive`    | Nothing for a while, and not finished                                  |
+
+Subagents also have an `outcome`, which says how a `done` subagent ended:
+
+| Outcome   | Meaning                                                                          |
+|-----------|----------------------------------------------------------------------------------|
+| `ok`      | Finished normally (Claude Code reported it completed, or it ended its turn)      |
+| `failed`  | Terminated by an error, e.g. an API error or a usage limit                       |
+| `killed`  | Stopped by the user or its parent (TaskStop, Esc)                                |
+| `unknown` | Still running, or no reliable signal                                             |
+
+It comes from the task notification the parent received for the subagent (if the subagent has
+not written anything since, i.e. was not resumed), else from the end of the subagent's own
+transcript: a synthetic API error message means `failed`, a `[Request interrupted…]` entry
+means `killed`. `ok` means the agent stopped normally, not that its work is correct: read its
+result. A failed or killed subagent counts as `done` even if its metadata never said finished.
+In the human `kg ls` output they show as `done ✗ failed` / `done ✗ killed`.
 
 ## `kg tail <id>`
 
@@ -96,12 +114,14 @@ to tell whether an agent is progressing, stuck, or done.
 ## `kg wait <id>... [--timeout SECS] [--poll MS]`
 
 Blocks until every given session or subagent has finished, printing one line per agent as it
-finishes (`done  a1b2c3d4e5  find where tokens are verified`), nothing else. A subagent is
-finished when it is `done`; a session when it is `idle` or `inactive`.
+finishes (`done  a1b2c3d4e5  find where tokens are verified`), nothing else. A subagent that
+failed or was killed is printed as `failed  <id>  <label>` or `killed  <id>  <label>` instead.
+A subagent is finished when it is `done`; a session when it is `idle` or `inactive`.
 
 | Exit code | Meaning                                                                     |
 |-----------|-----------------------------------------------------------------------------|
-| 0         | All finished                                                                |
+| 0         | All finished, none failed                                                   |
+| 3         | All finished, but at least one subagent failed or was killed                |
 | 2         | `--timeout` reached; the still-running ones are printed as `running  <id>  <state>  <label>` |
 | 1         | An id was not found or is ambiguous                                         |
 
@@ -113,8 +133,10 @@ again if it exits 2. `self` is refused here: your own session never finishes whi
 
 Prints an agent's final answer and nothing else: the message of its `SubagentHandback` report,
 or else its last assistant text. Exits 1 if it has none yet. If the agent is still running the
-text is printed anyway, with a warning on stderr. `--json` prints
-`{"id","kind","session_id","state","finished","text"}`.
+text is printed anyway, with a warning on stderr; likewise if it failed or was killed (the text
+is then whatever it said last, not a finished answer). `--json` prints
+`{"id","kind","session_id","state","outcome","finished","text"}`; `outcome` is as in `kg ls`
+(always `unknown` for a session).
 
 ## Ids and `self`
 
@@ -132,9 +154,12 @@ set, `self` is the most recently modified session whose `cwd` is the current dir
 
 ```sh
 kg ls --session self --flat --state working   # their ids
-kg wait a1b2c3d4e5 f6a7b8c9d0 --timeout 600   # exit 0: all done; 2: still running, call again
+kg wait a1b2c3d4e5 f6a7b8c9d0 --timeout 600   # exit 0: all ok; 3: one failed/killed; 2: call again
 kg result a1b2c3d4e5                          # each one's answer
 ```
+
+On exit 3, `kg ls --session self --flat --state failed` lists the casualties; a subagent that hit
+a usage limit can usually be resumed with SendMessage once the limit resets.
 
 **Check on your background subagents.**
 

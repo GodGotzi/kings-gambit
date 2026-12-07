@@ -2,9 +2,13 @@
 name = "kings-gambit"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 description = "King's Gambit: a terminal harness to command many Claude Code agents and watch their subagents"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/GodGotzi/kings-gambit"
+readme = "README.md"
+keywords = ["claude", "tui", "agents", "terminal", "ratatui"]
+categories = ["command-line-utilities"]
 
 [[bin]]
 name = "kg"
@@ -25,3 +29,6 @@ vt100 = "0.18.1"
 [profile.release]
 lto = "thin"
 strip = true
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"
