@@ -1,6 +1,5 @@
 //! The project file tree (bottom-left panel): every file, with changed ones
 //! marked by status letter and `+N −M` line counts, directories summed.
-#![allow(dead_code)]
 
 use crate::changes::{Entry, Snapshot, Status};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -168,6 +167,7 @@ impl TreeState {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn selected_path(&self) -> Option<&str> {
         self.selected.as_deref()
     }

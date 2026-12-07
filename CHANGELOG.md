@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- File tree panel (bottom left): the full project tree of the selected session's directory, changed files marked with status and `+N −M` line counts, folders show sums. `t` focuses it (`c` = changed files only, `n` = next change); click or Enter on a file opens its diff.
+- Diff tab in the main area: unified or side-by-side (`s`) git diff vs HEAD with line numbers, word-level highlights and hunk navigation (`n`/`p`); read-only, refreshes live.
+
 ### Fixed
 
 - A forked session now shows its own subagents (and its folded finished ones) nested under the fork

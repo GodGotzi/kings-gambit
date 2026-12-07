@@ -3,7 +3,6 @@
 //! A background thread (see [`Collector`]) runs the git CLI every couple of
 //! seconds and publishes an immutable [`Snapshot`]. [`file_diff`] produces a
 //! parsed unified diff for a single file on demand.
-#![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;

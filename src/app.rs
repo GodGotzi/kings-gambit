@@ -1,6 +1,8 @@
 //! The TUI: sessions and their subagents on the left, the selected one's live
 //! terminal or transcript on the right. Everything works by keyboard and mouse.
 
+use crate::changes::{self, FileDiff};
+use crate::diffview::DiffView;
 use crate::discovery::{Scanner, Session, State, ago, short_path};
 use crate::forks::{self, Fork};
 use crate::hooks::{self, EventLog, HookState};
@@ -8,6 +10,7 @@ use crate::notify;
 use crate::pane::{Launch, Pane};
 use crate::statusline::{self, Plan};
 use crate::transcript::{Item, Transcript};
+use crate::tree::{self, TreeEvent, TreeHits, TreeState};
 use crate::usage::{self, Collector};
 use anyhow::Result;
 use crossterm::event::{
@@ -65,6 +68,8 @@ enum Action {
     Upgrade,
     NextNeedsInput,
     Usage,
+    Tree,
+    ShowDiff,
     Leave,
     Fork,
     SendBack,
@@ -73,6 +78,14 @@ enum Action {
     ShowTerminal,
     ShowLog,
     Live,
+}
+
+/// A file diff opened from the tree (shown as a tab in the main area).
+struct OpenDiff {
+    root: PathBuf,
+    path: String,
+    diff: FileDiff,
+    view: DiffView,
 }
 
 struct Armed {
@@ -91,6 +104,7 @@ struct Hits {
     /// Screen rows of "… +N lines" notes in the transcript.
     expand_rows: Vec<u16>,
     buttons: Vec<(Rect, Action)>,
+    tree: Rect,
 }
 
 struct App {
@@ -149,6 +163,14 @@ struct App {
     /// Token totals computed from the transcripts, on a background thread.
     local_usage: Collector,
     show_usage: bool,
+    changes: changes::Collector,
+    tree: TreeState,
+    tree_hits: TreeHits,
+    show_tree: bool,
+    tree_focus: bool,
+    diff: Option<OpenDiff>,
+    diff_active: bool,
+    diff_loaded: Instant,
 }
 
 /// A hook state older than this, with no other sign of life, is not trusted.
@@ -274,6 +296,14 @@ impl App {
             plan_checked: Instant::now(),
             local_usage: Collector::new(),
             show_usage: false,
+            changes: changes::Collector::new(),
+            tree: TreeState::new(),
+            tree_hits: TreeHits::default(),
+            show_tree: true,
+            tree_focus: false,
+            diff: None,
+            diff_active: false,
+            diff_loaded: Instant::now(),
         };
         app.poll_events();
         app.rescan();
@@ -301,6 +331,9 @@ impl App {
             }
             if self.show_usage {
                 self.local_usage.refresh();
+            }
+            if self.diff_active && self.diff_loaded.elapsed() > Duration::from_secs(2) {
+                self.reload_diff();
             }
             if self.last_exe_check.elapsed() > Duration::from_secs(3) {
                 self.last_exe_check = Instant::now();
@@ -712,7 +745,8 @@ impl App {
     }
 
     fn showing_terminal(&self) -> bool {
-        matches!(&self.sel, Some(Key::Session(s)) if self.pane(s).is_some() && !self.show_log.contains(s))
+        !self.diff_active
+            && matches!(&self.sel, Some(Key::Session(s)) if self.pane(s).is_some() && !self.show_log.contains(s))
     }
 
     fn transcript_path(&self) -> Option<PathBuf> {
@@ -826,8 +860,28 @@ impl App {
                     self.quit = true;
                 }
             }
+            Action::Tree => {
+                // hidden -> focused -> (focused again: hidden); `t` / Esc inside the tree only unfocuses
+                if !self.show_tree {
+                    self.show_tree = true;
+                    self.tree_focus = true;
+                } else if !self.tree_focus {
+                    self.tree_focus = true;
+                } else {
+                    self.show_tree = false;
+                    self.tree_focus = false;
+                }
+                self.mode = Mode::Browse;
+            }
+            Action::ShowDiff => {
+                if self.diff.is_some() {
+                    self.diff_active = true;
+                    self.mode = Mode::Browse;
+                }
+            }
             Action::Leave => self.mode = Mode::Browse,
             Action::ShowTerminal | Action::ShowLog => {
+                self.diff_active = false;
                 if let Some(Key::Session(id)) = self.sel.clone() {
                     if a == Action::ShowLog {
                         self.show_log.insert(id);
@@ -1146,6 +1200,38 @@ impl App {
         self.rebuild_rows();
     }
 
+    fn tree_event(&mut self, ev: TreeEvent) {
+        if let TreeEvent::OpenFile(path) = ev {
+            self.open_diff(path);
+        }
+    }
+
+    fn open_diff(&mut self, path: String) {
+        let root = self.changes.snapshot().root.clone();
+        let diff = changes::file_diff(&root, &path);
+        let view = match self.diff.take() {
+            Some(d) if d.path == path && d.root == root => d.view,
+            _ => DiffView::new(),
+        };
+        self.diff = Some(OpenDiff {
+            root,
+            path,
+            diff,
+            view,
+        });
+        self.diff_active = true;
+        self.diff_loaded = Instant::now();
+        self.mode = Mode::Browse;
+    }
+
+    fn reload_diff(&mut self) {
+        self.changes.refresh();
+        if let Some(d) = &mut self.diff {
+            d.diff = changes::file_diff(&d.root, &d.path);
+        }
+        self.diff_loaded = Instant::now();
+    }
+
     fn key_browse(&mut self, k: KeyEvent) {
         if self.help {
             self.help = false;
@@ -1156,7 +1242,35 @@ impl App {
         }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let page = self.hits.main_inner.height.max(2) as isize - 1;
+        if self.tree_focus && self.show_tree {
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('t') if !ctrl => {
+                    self.tree_focus = false;
+                    return;
+                }
+                KeyCode::Char('q' | '?' | 'u' | '!' | '/') | KeyCode::Tab => {}
+                _ if ctrl => {}
+                _ => {
+                    let snap = self.changes.snapshot();
+                    let rows = self.tree_hits.rows.len().max(1);
+                    let ev = self.tree.key(&snap, k, rows);
+                    self.tree_event(ev);
+                    return;
+                }
+            }
+        } else if self.diff_active {
+            if k.code == KeyCode::Esc {
+                self.diff_active = false;
+                return;
+            }
+            if let Some(d) = &mut self.diff
+                && d.view.key(k, page.max(1) as usize)
+            {
+                return;
+            }
+        }
         match k.code {
+            KeyCode::Char('t') if !ctrl => self.act(Action::Tree),
             KeyCode::Char('u') if ctrl => self.act(Action::Usage),
             KeyCode::Char('q') => self.act(Action::Quit),
             KeyCode::Char('/') => {
@@ -1225,7 +1339,10 @@ impl App {
                 } else {
                     WHEEL_LINES
                 };
-                if self.hits.list.contains(pos) {
+                if self.hits.tree.contains(pos) {
+                    let snap = self.changes.snapshot();
+                    self.tree.scroll(&snap, d as i32);
+                } else if self.hits.list.contains(pos) {
                     let max = self
                         .list_len()
                         .saturating_sub(self.hits.list.height as usize);
@@ -1233,7 +1350,13 @@ impl App {
                         (self.list_offset as isize + d).clamp(0, max as isize) as usize;
                     self.keep_sel_visible = false;
                 } else if self.hits.main.contains(pos) {
-                    self.scroll_main(d);
+                    if self.diff_active
+                        && let Some(o) = &mut self.diff
+                    {
+                        o.view.scroll(d as i32);
+                    } else {
+                        self.scroll_main(d);
+                    }
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -1269,7 +1392,22 @@ impl App {
                     self.act(a);
                     return;
                 }
+                if self.hits.tree.contains(pos) {
+                    self.tree_focus = true;
+                    self.mode = Mode::Browse;
+                    let ev = self.tree.click(&self.tree_hits, m.column, m.row);
+                    self.tree_event(ev);
+                    return;
+                }
+                if self.diff_active && in_main {
+                    self.mode = Mode::Browse;
+                    if let Some(o) = &mut self.diff {
+                        o.view.click(m.column, m.row);
+                    }
+                    return;
+                }
                 if self.hits.list.contains(pos) {
+                    self.tree_focus = false;
                     self.mode = Mode::Browse;
                     let hit = self
                         .hits
@@ -1349,8 +1487,16 @@ impl App {
         let list_w = (body.width * 32 / 100).clamp(30, 56).min(body.width / 2);
         let [left, right] =
             Layout::horizontal([Constraint::Length(list_w), Constraint::Min(10)]).areas(body);
+        let tree_h = if self.show_tree && left.height >= 18 {
+            (left.height * 2 / 5).max(8)
+        } else {
+            0
+        };
+        let [list_area, tree_area] =
+            Layout::vertical([Constraint::Min(6), Constraint::Length(tree_h)]).areas(left);
         self.draw_header(f, header);
-        self.draw_list(f, left);
+        self.draw_list(f, list_area);
+        self.draw_tree(f, tree_area);
         self.draw_main(f, right);
         self.draw_footer(f, footer);
         if self.help {
@@ -1362,6 +1508,27 @@ impl App {
         if self.show_usage {
             self.draw_usage(f, body);
         }
+    }
+
+    fn draw_tree(&mut self, f: &mut Frame, area: Rect) {
+        let root = self
+            .sel_session_id()
+            .and_then(|id| self.session(&id).map(|s| PathBuf::from(&s.cwd)))
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| self.launch_dir.clone());
+        self.changes.set_root(Some(root.clone()));
+        if self.diff.as_ref().is_some_and(|d| d.root != root) {
+            self.diff = None;
+            self.diff_active = false;
+        }
+        if area.height == 0 {
+            self.hits.tree = Rect::default();
+            self.tree_hits = TreeHits::default();
+            return;
+        }
+        let snap = self.changes.snapshot();
+        self.hits.tree = area;
+        self.tree_hits = tree::draw(f, area, &mut self.tree, &snap, self.tree_focus);
     }
 
     fn draw_fork_input(&mut self, f: &mut Frame, area: Rect) {
@@ -1965,12 +2132,22 @@ impl App {
         {
             let on_log = self.show_log.contains(id);
             for (label, act, active) in [
-                (" Terminal ", Action::ShowTerminal, !on_log),
-                (" Log ", Action::ShowLog, on_log),
+                (
+                    " Terminal ",
+                    Action::ShowTerminal,
+                    !on_log && !self.diff_active,
+                ),
+                (" Log ", Action::ShowLog, on_log && !self.diff_active),
             ] {
                 x = self.button(f, x, area.y, label, act, active) + 1;
             }
         }
+        if let Some(d) = &self.diff {
+            let name = d.path.rsplit('/').next().unwrap_or(&d.path).to_string();
+            let label = format!(" Diff: {} ", clip(&name, 24));
+            x = self.button(f, x, area.y, &label, Action::ShowDiff, self.diff_active) + 1;
+        }
+        let _ = x;
         if !meta.is_empty() {
             let mw = (meta.width() as u16).min(area.width.saturating_sub(4));
             let r = Rect::new(
@@ -1982,6 +2159,19 @@ impl App {
             f.render_widget(Line::from(meta).fg(DIM), r);
         }
 
+        if self.diff_active
+            && let Some(d) = &mut self.diff
+        {
+            let snap = self.changes.snapshot();
+            let (a, r) = snap
+                .entries
+                .iter()
+                .find(|e| e.path == d.path)
+                .map(|e| (e.added, e.removed))
+                .unwrap_or((0, 0));
+            d.view.draw(f, inner, &d.diff, a, r);
+            return;
+        }
         if self.showing_terminal() {
             let id = self.sel_session_id().unwrap_or_default();
             if let Some(p) = self.pane(&id) {
@@ -2222,6 +2412,7 @@ impl App {
                 },
                 Action::Expand,
             ),
+            (" Files ", Action::Tree),
             (" Help ", Action::Help),
             (" Quit ", Action::Quit),
         ];
@@ -2277,6 +2468,14 @@ fn draw_help(f: &mut Frame, area: Rect) {
         (
             "  Ctrl+U · u · F10",
             "usage: plan limits and token totals (F10 while typing)",
+        ),
+        (
+            "  t",
+            "file tree: focus, unfocus, hide (↑↓ ←→ Enter, c = changed only)",
+        ),
+        (
+            "  tree Enter",
+            "open the file's diff as a tab (Esc closes; s split, n/p hunk)",
         ),
         ("  Ctrl+Q", "while typing: back to the list"),
         ("  q  q", "quit"),

@@ -1,5 +1,4 @@
 //! Read-only diff viewer drawn in the main area (unified or side-by-side).
-#![allow(dead_code)]
 
 use crate::changes::{DiffLine, FileDiff, LineKind};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
