@@ -32,6 +32,14 @@ impl vt100::Callbacks for Bell {
     }
 }
 
+/// How to start Claude in a pane.
+pub enum Launch {
+    New,
+    Resume(String),
+    /// Copy the parent's conversation into a new session running in parallel.
+    Fork { parent: String, prompt: Option<String> },
+}
+
 pub struct Pane {
     pub session_id: String,
     pub cwd: PathBuf,
@@ -53,7 +61,7 @@ impl Pane {
     /// start a fresh one whose id we choose, so we can find its transcript.
     pub fn spawn(
         cwd: PathBuf,
-        resume: Option<String>,
+        launch: Launch,
         extra_args: &[String],
         rows: u16,
         cols: u16,
@@ -63,18 +71,29 @@ impl Pane {
             .context("opening a pseudo-terminal")?;
         let claude = std::env::var("KG_CLAUDE").unwrap_or_else(|_| "claude".into());
         let mut cmd = CommandBuilder::new(claude);
-        let session_id = match resume {
-            Some(id) => {
-                cmd.args(["--resume", &id]);
-                id
-            }
-            None => {
+        let mut first_prompt = None;
+        let session_id = match launch {
+            Launch::New => {
                 let id = uuid::Uuid::new_v4().to_string();
                 cmd.args(["--session-id", &id]);
                 id
             }
+            Launch::Resume(id) => {
+                cmd.args(["--resume", &id]);
+                id
+            }
+            Launch::Fork { parent, prompt } => {
+                // A new session id that starts with the parent's full conversation.
+                let id = uuid::Uuid::new_v4().to_string();
+                cmd.args(["--resume", &parent, "--fork-session", "--session-id", &id]);
+                first_prompt = prompt;
+                id
+            }
         };
         cmd.args(extra_args);
+        if let Some(p) = first_prompt {
+            cmd.arg(p);
+        }
         cmd.cwd(&cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");

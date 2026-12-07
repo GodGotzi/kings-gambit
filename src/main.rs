@@ -3,6 +3,7 @@
 mod app;
 mod cli;
 mod discovery;
+mod forks;
 mod hooks;
 mod notify;
 mod pane;
@@ -20,7 +21,7 @@ use std::path::PathBuf;
 struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
-    /// Show sessions active within this many hours.
+    /// Show sessions active within this many hours (0 = no limit).
     #[arg(long, default_value_t = 6.0, global = true)]
     hours: f64,
     /// Directory new Claude sessions start in (TUI only). Defaults to the current directory.
@@ -38,6 +39,18 @@ enum Cmd {
         /// Machine-readable JSON (for Claude itself to read).
         #[arg(long)]
         json: bool,
+        /// Only these states: working, needs-input, idle, done, inactive (repeatable or comma list).
+        #[arg(long, value_name = "STATE", value_delimiter = ',', value_parser = cli::parse_state)]
+        state: Vec<discovery::State>,
+        /// Only this session (id prefix, or `self`) and its subagents; searches the last 30 days.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Case-insensitive substring of a session title or subagent description/type.
+        #[arg(long = "match", value_name = "TEXT")]
+        needle: Option<String>,
+        /// One line per subagent with its parent session id (JSON: flat array with `session_id`).
+        #[arg(long)]
+        flat: bool,
     },
     /// Print the transcript of a session or subagent (id or unique prefix).
     Tail {
@@ -51,6 +64,28 @@ enum Cmd {
         /// Do not truncate tool results and thinking.
         #[arg(long)]
         full: bool,
+        /// One JSON object per item: {"kind":"prompt|text|thinking|tool|result", ...}.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Block until the given sessions/subagents finish (exit 0; 2 on timeout; 1 if not found).
+    Wait {
+        /// Ids or unique prefixes (`self` is not allowed: it would never finish).
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// Give up after this many seconds (default: wait forever).
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<f64>,
+        /// Poll interval in milliseconds.
+        #[arg(long, value_name = "MS", default_value_t = 1000)]
+        poll: u64,
+    },
+    /// Print an agent's final answer: its last assistant text (or SubagentHandback report).
+    Result {
+        id: String,
+        /// One JSON object: id, kind, session_id, state, finished, text.
+        #[arg(long)]
+        json: bool,
     },
     /// Manage kg's Claude Code hooks (exact states + desktop notifications).
     Hooks {
@@ -74,10 +109,25 @@ enum HooksCmd {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let window = std::time::Duration::from_secs_f64(cli.hours * 3600.0);
+    let window = if cli.hours > 0.0 && cli.hours.is_finite() {
+        std::time::Duration::from_secs_f64(cli.hours * 3600.0)
+    } else {
+        std::time::Duration::MAX // --hours 0: no limit
+    };
     match cli.cmd {
-        Some(Cmd::Ls { json }) => cli::ls(window, json),
-        Some(Cmd::Tail { id, follow, items, full }) => cli::tail(&id, follow, items, full),
+        Some(Cmd::Ls { json, state, session, needle, flat }) => {
+            cli::ls(window, &cli::LsOpts { json, flat, states: state, session, needle })
+        }
+        Some(Cmd::Tail { id, follow, items, full, json }) => cli::tail(&id, follow, items, full, json),
+        Some(Cmd::Wait { ids, timeout, poll }) => {
+            let timeout = timeout.map(|s| std::time::Duration::from_secs_f64(s.max(0.0)));
+            let poll = std::time::Duration::from_millis(poll.max(50));
+            if !cli::wait(&ids, timeout, poll)? {
+                std::process::exit(2);
+            }
+            Ok(())
+        }
+        Some(Cmd::Result { id, json }) => cli::result(&id, json),
         Some(Cmd::Hook) => {
             let _ = hooks::run_hook();
             Ok(())
@@ -114,7 +164,30 @@ fn main() -> anyhow::Result<()> {
                 Some(d) => d,
                 None => std::env::current_dir()?,
             };
+            install_crash_log();
             app::run(window, dir, cli.claude_args)
         }
     }
+}
+
+/// The TUI owns the screen, so a panic message would vanish with it. Also
+/// write it to ~/.local/state/kg/crash.log (ratatui restores the terminal).
+fn install_crash_log() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let dir = hooks::state_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bt = std::backtrace::Backtrace::force_capture();
+        let entry = format!("=== kg {} crashed at unix {secs} ===\n{info}\n{bt}\n", env!("CARGO_PKG_VERSION"));
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
+            use std::io::Write;
+            let _ = f.write_all(entry.as_bytes());
+        }
+        previous(info);
+        eprintln!("kg crashed; details were saved to {}", dir.join("crash.log").display());
+    }));
 }

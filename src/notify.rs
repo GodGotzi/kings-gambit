@@ -282,6 +282,12 @@ fn read_active(path: &Path) -> Option<(String, Duration)> {
     Some((content, age))
 }
 
+#[cfg(not(unix))]
+fn spawn_helper(_args: &[String], _session_id: &str, _focus_file: &Path) {
+    // Desktop notifications are Linux-only for now (notify-send).
+}
+
+#[cfg(unix)]
 fn spawn_helper(args: &[String], session_id: &str, focus_file: &Path) {
     use std::os::unix::process::CommandExt;
     let _ = Command::new("sh")

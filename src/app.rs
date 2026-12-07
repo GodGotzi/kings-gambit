@@ -4,7 +4,8 @@
 use crate::discovery::{ago, short_path, Scanner, Session, State};
 use crate::hooks::{self, EventLog, HookState};
 use crate::notify;
-use crate::pane::Pane;
+use crate::forks::{self, Fork};
+use crate::pane::{Launch, Pane};
 use crate::transcript::{Item, Transcript};
 use anyhow::Result;
 use crossterm::event::{
@@ -60,6 +61,10 @@ enum Action {
     Help,
     Quit,
     Leave,
+    Fork,
+    SendBack,
+    ForkStart,
+    ForkCancel,
     ShowTerminal,
     ShowLog,
     Live,
@@ -93,6 +98,12 @@ struct App {
     last_child: HashSet<Key>,
     open_finished: HashSet<String>,
     show_older: bool,
+    /// Session ids in first-seen order (newest first), for a list that doesn't jump.
+    order: Vec<String>,
+    /// Registered forks (parallel copies of a session), from forks.json.
+    forks: Vec<Fork>,
+    /// The "fork this session" prompt, while it is open.
+    fork_input: Option<ForkInput>,
     sel: Option<Key>,
     list_offset: usize,
     keep_sel_visible: bool,
@@ -121,6 +132,11 @@ struct App {
 
 /// A hook state older than this, with no other sign of life, is not trusted.
 const HOOK_STALE: Duration = Duration::from_secs(30 * 60);
+
+struct ForkInput {
+    parent: String,
+    text: String,
+}
 
 struct RenderCache {
     path: PathBuf,
@@ -169,6 +185,9 @@ impl App {
             last_child: HashSet::new(),
             open_finished: HashSet::new(),
             show_older: false,
+            order: Vec::new(),
+            forks: Vec::new(),
+            fork_input: None,
             sel: None,
             list_offset: 0,
             keep_sel_visible: true,
@@ -281,6 +300,7 @@ impl App {
 
     fn rescan(&mut self) {
         self.last_scan = Instant::now();
+        self.forks = forks::load();
         let owned: Vec<String> = self.panes.iter().map(|p| p.session_id.clone()).collect();
         let mut found = self.scanner.scan(self.window, &owned);
         let mut sessions = Vec::new();
@@ -298,6 +318,14 @@ impl App {
                 }),
             }
         }
+        // Stable order: a session keeps its place; new ones enter at the top.
+        for s in &found {
+            if !self.order.contains(&s.id) {
+                self.order.insert(0, s.id.clone());
+            }
+        }
+        let pos = |id: &str| self.order.iter().position(|x| x == id).unwrap_or(usize::MAX);
+        found.sort_by_key(|s| pos(&s.id));
         sessions.extend(found);
         for s in &mut sessions {
             self.apply_hook_state(s);
@@ -312,12 +340,25 @@ impl App {
         let mut rows = Vec::new();
         let mut last = HashSet::new();
         let is_older = |s: &Session| self.is_older(s);
-        let (live, older): (Vec<&Session>, Vec<&Session>) = self.sessions.iter().partition(|s| !is_older(s));
+        // A fork is drawn under its parent (when the parent is listed).
+        let nested: HashSet<&str> = self
+            .forks
+            .iter()
+            .filter(|f| self.sessions.iter().any(|s| s.id == f.parent))
+            .map(|f| f.id.as_str())
+            .collect();
+        let (live, older): (Vec<&Session>, Vec<&Session>) =
+            self.sessions.iter().filter(|s| !nested.contains(s.id.as_str())).partition(|s| !is_older(s));
         let mut push = |s: &Session, rows: &mut Vec<Key>| {
             rows.push(Key::Session(s.id.clone()));
-            let (active, finished): (Vec<_>, Vec<_>) =
-                s.subs.iter().partition(|x| matches!(x.state, State::Working | State::Waiting));
-            let mut children: Vec<Key> = active.iter().map(|x| Key::Sub(s.id.clone(), x.id.clone())).collect();
+            let (active, finished): (Vec<_>, Vec<_>) = s.subs.iter().partition(|x| sub_visible(x));
+            let mut children: Vec<Key> = self
+                .forks
+                .iter()
+                .filter(|f| f.parent == s.id && self.sessions.iter().any(|x| x.id == f.id))
+                .map(|f| Key::Session(f.id.clone()))
+                .collect();
+            children.extend(active.iter().map(|x| Key::Sub(s.id.clone(), x.id.clone())));
             if !finished.is_empty() {
                 children.push(Key::Finished(s.id.clone()));
                 if self.open_finished.contains(&s.id) {
@@ -454,7 +495,13 @@ impl App {
             self.armed = None;
         }
         match a {
-            Action::New => self.launch(self.launch_dir.clone(), None),
+            Action::New => {
+                self.launch(self.launch_dir.clone(), Launch::New);
+            }
+            Action::Fork => self.begin_fork(),
+            Action::ForkStart => self.start_fork(),
+            Action::ForkCancel => self.fork_input = None,
+            Action::SendBack => self.send_back(),
             Action::Open => self.open(),
             Action::Close => self.close(),
             Action::Expand => {
@@ -490,9 +537,9 @@ impl App {
         }
     }
 
-    fn launch(&mut self, dir: PathBuf, resume: Option<String>) {
+    fn launch(&mut self, dir: PathBuf, launch: Launch) -> Option<String> {
         let (rows, cols) = self.term_size;
-        match Pane::spawn(dir, resume, &self.claude_args, rows, cols) {
+        match Pane::spawn(dir, launch, &self.claude_args, rows, cols) {
             Ok(p) => {
                 let id = p.session_id.clone();
                 self.panes.retain(|q| q.session_id != id);
@@ -502,9 +549,88 @@ impl App {
                 self.show_log.remove(&id);
                 self.mode = Mode::Terminal;
                 self.flash("session started · Ctrl+Q or click the list to go back");
+                Some(id)
             }
-            Err(e) => self.flash(format!("could not start claude: {e:#}")),
+            Err(e) => {
+                self.flash(format!("could not start claude: {e:#}"));
+                None
+            }
         }
+    }
+
+    fn fork_of(&self, id: &str) -> Option<&Fork> {
+        self.forks.iter().find(|f| f.id == id)
+    }
+
+    /// Open the "fork this session" prompt.
+    fn begin_fork(&mut self) {
+        let Some(id) = self.sel_session_id() else { return };
+        let has_history = self.session(&id).is_some_and(|s| !s.path.as_os_str().is_empty());
+        if !has_history {
+            self.flash("nothing to fork yet: send the session a message first");
+            return;
+        }
+        self.mode = Mode::Browse;
+        self.fork_input = Some(ForkInput { parent: id, text: String::new() });
+    }
+
+    /// Start the fork: a copy of the parent's conversation, running in parallel.
+    fn start_fork(&mut self) {
+        let Some(input) = self.fork_input.take() else { return };
+        let Some(parent) = self.session(&input.parent).cloned() else { return };
+        let task = input.text.trim().to_string();
+        let prompt = (!task.is_empty()).then(|| forks::fork_prompt(&parent.id, &task));
+        let dir = PathBuf::from(&parent.cwd);
+        let dir = if dir.is_dir() { dir } else { self.launch_dir.clone() };
+        let launch = Launch::Fork { parent: parent.id.clone(), prompt };
+        if let Some(id) = self.launch(dir, launch) {
+            if let Err(e) = forks::add(&id, &parent.id, &task, &parent.cwd) {
+                self.flash(format!("fork started, but not registered: {e:#}"));
+            } else {
+                self.flash(if self.hooks_on {
+                    "fork started · the main session will be told about it"
+                } else {
+                    "fork started · run kg hooks install so the main session learns about it"
+                });
+            }
+            self.rescan();
+        }
+    }
+
+    /// Paste a fork's result into its parent's prompt (not sent: you review it).
+    fn send_back(&mut self) {
+        let Some(Key::Session(id)) = self.sel.clone() else { return };
+        let Some(fork) = self.fork_of(&id).cloned() else {
+            self.flash("select a fork (⑂) to send its result back");
+            return;
+        };
+        let result = fork.result.clone().or_else(|| {
+            let path = self.session(&id)?.path.clone();
+            let mut t = Transcript::new(path);
+            t.refresh();
+            t.items.iter().rev().find_map(|i| match i {
+                Item::Text(x) => Some(x.clone()),
+                _ => None,
+            })
+        });
+        let Some(result) = result else {
+            self.flash("this fork has no result yet");
+            return;
+        };
+        let parent_live = self.pane(&fork.parent).is_some_and(|p| p.exited.is_none());
+        if !parent_live {
+            self.flash("the main session isn't running in kg; with hooks it gets this result automatically");
+            return;
+        }
+        let what = if fork.task.is_empty() { "side conversation".to_string() } else { fork.task.clone() };
+        let text = format!("[Result from fork {} \"{}\"]\n{}", &fork.id[..8], what, result.trim());
+        if let Some(p) = self.panes.iter_mut().find(|p| p.session_id == fork.parent) {
+            p.paste(&text);
+        }
+        self.select(Key::Session(fork.parent.clone()));
+        self.show_log.remove(&fork.parent);
+        self.mode = Mode::Terminal;
+        self.flash("result pasted into the main session: review it, then press Enter");
     }
 
     /// Enter / double-click: type into a kg session, or bring an outside session into kg.
@@ -527,7 +653,7 @@ impl App {
                 }
                 let dir = PathBuf::from(&s.cwd);
                 let dir = if dir.is_dir() { dir } else { self.launch_dir.clone() };
-                self.launch(dir, Some(id));
+                self.launch(dir, Launch::Resume(id));
             }
             Some(Key::Sub(..)) => self.flash("subagents are read-only: their log is shown on the right"),
             _ => {}
@@ -574,6 +700,12 @@ impl App {
 
     fn handle(&mut self, ev: Event) {
         match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release && self.fork_input.is_some() => self.key_fork_input(k),
+            Event::Paste(text) if self.fork_input.is_some() => {
+                if let Some(i) = &mut self.fork_input {
+                    i.text.push_str(&text.replace(['\r', '\n'], " "));
+                }
+            }
             Event::Key(k) if k.kind != KeyEventKind::Release => {
                 if self.mode == Mode::Terminal {
                     self.key_terminal(k);
@@ -609,6 +741,26 @@ impl App {
         }
     }
 
+    fn key_fork_input(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(input) = &mut self.fork_input else { return };
+        match k.code {
+            KeyCode::Esc => self.fork_input = None,
+            KeyCode::Enter => self.start_fork(),
+            KeyCode::Backspace if ctrl => {
+                let t = input.text.trim_end();
+                let cut = t.rfind(' ').map_or(0, |i| i + 1);
+                input.text.truncate(cut);
+            }
+            KeyCode::Backspace => {
+                input.text.pop();
+            }
+            KeyCode::Char('u') if ctrl => input.text.clear(),
+            KeyCode::Char(c) if !ctrl => input.text.push(c),
+            _ => {}
+        }
+    }
+
     fn key_browse(&mut self, k: KeyEvent) {
         if self.help {
             self.help = false;
@@ -624,6 +776,8 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.move_sel(-1),
             KeyCode::Enter => self.act(Action::Open),
             KeyCode::Char('n') => self.act(Action::New),
+            KeyCode::Char('f') => self.act(Action::Fork),
+            KeyCode::Char('b') => self.act(Action::SendBack),
             KeyCode::Char('x') => self.act(Action::Close),
             KeyCode::Char('e') => self.act(Action::Expand),
             KeyCode::Tab => {
@@ -667,6 +821,14 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.help {
                     self.help = false;
+                    return;
+                }
+                if self.fork_input.is_some() {
+                    // Only the prompt's own buttons respond; a click elsewhere cancels.
+                    match self.hits.buttons.iter().find(|(r, _)| r.contains(pos)).map(|b| b.1) {
+                        Some(a @ (Action::ForkStart | Action::ForkCancel)) => self.act(a),
+                        _ => self.fork_input = None,
+                    }
                     return;
                 }
                 if let Some(a) = self.hits.buttons.iter().find(|(r, _)| r.contains(pos)).map(|b| b.1) {
@@ -717,6 +879,18 @@ impl App {
 
     fn draw(&mut self, f: &mut Frame) {
         self.hits.buttons.clear();
+        let a = f.area();
+        if a.width < 60 || a.height < 12 {
+            self.hits = Hits::default();
+            let msg = vec![
+                Line::from("King's Gambit").fg(ACCENT).bold(),
+                Line::from(format!("needs at least 60×12, this is {}×{}", a.width, a.height)).fg(DIM),
+                Line::from("q quits").fg(DIM),
+            ];
+            let y = a.y + a.height.saturating_sub(3) / 2;
+            f.render_widget(Paragraph::new(msg).centered(), Rect::new(a.x, y, a.width, a.height.min(3)));
+            return;
+        }
         let [header, body, footer] =
             Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
         let list_w = (body.width * 32 / 100).clamp(30, 56).min(body.width / 2);
@@ -728,6 +902,56 @@ impl App {
         if self.help {
             draw_help(f, body);
         }
+        if self.fork_input.is_some() {
+            self.draw_fork_input(f, body);
+        }
+    }
+
+    fn draw_fork_input(&mut self, f: &mut Frame, area: Rect) {
+        let Some(input) = &self.fork_input else { return };
+        let parent = self.session(&input.parent).map(|s| s.title.clone()).unwrap_or_default();
+        let text = input.text.clone();
+        let w = 72.min(area.width);
+        let h = 11.min(area.height);
+        let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(ACCENT))
+            .title(" ⑂ Fork session ".bold());
+        let inner = block.inner(r);
+        f.render_widget(Clear, r);
+        f.render_widget(block, r);
+        let iw = inner.width.saturating_sub(4) as usize;
+        let lines = vec![
+            Line::from(vec![Span::styled("Copy of ", Style::default().fg(DIM)), Span::raw(parent).bold()]),
+            Line::from("Same context, runs in parallel; the main session is told about it.").fg(DIM),
+            Line::from(""),
+            Line::from("Task for the fork (leave empty for an open side conversation):"),
+        ];
+        f.render_widget(Paragraph::new(lines), Rect::new(inner.x + 1, inner.y, inner.width - 2, 4));
+        // The text field: show the end of long input.
+        let shown: String = {
+            let mut v: Vec<char> = text.chars().collect();
+            let mut wsum = 0;
+            let mut start = v.len();
+            while start > 0 && wsum + v[start - 1].width().unwrap_or(0) < iw {
+                start -= 1;
+                wsum += v[start].width().unwrap_or(0);
+            }
+            v.drain(..start);
+            v.into_iter().collect()
+        };
+        let field = Rect::new(inner.x + 1, inner.y + 5, inner.width - 2, 1);
+        f.render_widget(
+            Line::from(format!(" {shown:<iw$} ")).style(Style::default().bg(BTN_BG)),
+            field,
+        );
+        f.set_cursor_position((field.x + 1 + shown.width() as u16, field.y));
+        let by = inner.y + inner.height.saturating_sub(1);
+        let mut x = inner.x + 1;
+        x = self.button(f, x, by, " Start fork ", Action::ForkStart, true) + 1;
+        x = self.button(f, x, by, " Cancel ", Action::ForkCancel, false) + 2;
+        f.render_widget(Line::from("Enter start · Esc cancel").fg(DIM), Rect::new(x, by, inner.right().saturating_sub(x), 1));
     }
 
     fn draw_header(&self, f: &mut Frame, area: Rect) {
@@ -748,14 +972,22 @@ impl App {
             spans.push(Span::styled("● ", Style::default().fg(GOLD)));
             spans.push(Span::styled(format!("{waiting} needs input   "), Style::default().fg(GOLD).bold()));
         }
-        f.render_widget(Line::from(spans), area);
+        let left = Line::from(spans);
+        let used = left.width() as u16;
+        f.render_widget(left, area);
+        // Right side only gets the space that is left over, least important first.
         let hooks = if self.hooks_on {
-            Span::styled("hooks on  ", Style::default().fg(Color::Green))
+            Span::styled("● live  ", Style::default().fg(Color::Green))
         } else {
-            Span::styled("hooks off: run kg hooks install  ", Style::default().fg(GOLD))
+            Span::styled("hooks off (see ?)  ", Style::default().fg(DIM))
         };
         let dir = Span::styled(format!("{} ", short_path(&self.launch_dir.to_string_lossy())), Style::default().fg(DIM));
-        f.render_widget(Line::from(vec![hooks, dir]).right_aligned(), area);
+        let room = area.width.saturating_sub(used + 2) as usize;
+        let mut right = vec![hooks, dir];
+        while !right.is_empty() && right.iter().map(|s| s.width()).sum::<usize>() > room {
+            right.pop();
+        }
+        f.render_widget(Line::from(right).right_aligned(), area);
     }
 
     fn draw_list(&mut self, f: &mut Frame, area: Rect) {
@@ -776,7 +1008,7 @@ impl App {
         for key in &self.rows {
             let start = lines.len();
             let selected = Some(key) == self.sel.as_ref();
-            for l in self.row_lines(key) {
+            for l in self.row_lines(key, w) {
                 lines.push((pad(l, w, selected), key.clone()));
             }
             if selected {
@@ -814,8 +1046,33 @@ impl App {
         f.render_widget(Paragraph::new(visible), inner);
     }
 
-    fn row_lines(&self, key: &Key) -> Vec<Line<'static>> {
+    fn row_lines(&self, key: &Key, width: usize) -> Vec<Line<'static>> {
         match key {
+            Key::Session(id) if self.fork_of(id).is_some_and(|f| self.session(&f.parent).is_some()) => {
+                let (Some(s), Some(fork)) = (self.session(id), self.fork_of(id)) else { return vec![] };
+                let last = self.last_child.contains(key);
+                let (branch, rail) = if last { ("└─", "   ") } else { ("├─", "│  ") };
+                let name = if fork.task.is_empty() { "side conversation".to_string() } else { fork.task.clone() };
+                let l1 = fit(
+                    vec![
+                        Span::styled(format!("   {branch} "), Style::default().fg(DIM)),
+                        Span::styled("⑂ ", Style::default().fg(ACCENT).bold()),
+                        Span::styled(name, Style::default().fg(ACCENT)),
+                    ],
+                    width,
+                    2,
+                );
+                let mut l2 = vec![
+                    Span::styled(format!("   {rail}  "), Style::default().fg(DIM)),
+                    Span::styled("● ", Style::default().fg(state_color(s.state))),
+                    Span::styled(state_label(s.state), Style::default().fg(state_color(s.state))),
+                    Span::styled(format!(" · fork · {}", ago(s.mtime)), Style::default().fg(DIM)),
+                ];
+                if self.pane(id).is_some_and(|p| p.exited.is_none()) {
+                    l2.push(Span::styled(" · in kg", Style::default().fg(ACCENT)));
+                }
+                vec![Line::from(l1), Line::from(fit(l2, width, 3))]
+            }
             Key::Session(id) => {
                 let Some(s) = self.session(id) else { return vec![] };
                 let pane = self.pane(id);
@@ -826,6 +1083,7 @@ impl App {
                 if self.needs_input(s) && s.state != State::Waiting {
                     l1.push(Span::styled("  needs input", Style::default().fg(GOLD)));
                 }
+                let l1 = fit(l1, width, 1);
                 let label = match self.hook_states.get(id) {
                     Some((HookState::NeedsInput, _, Some(msg))) if s.state == State::Waiting => {
                         crate::transcript::truncate(msg, 48)
@@ -844,6 +1102,7 @@ impl App {
                     let tag = if p.exited.is_some() { " · exited" } else { " · in kg" };
                     l2.push(Span::styled(tag, Style::default().fg(ACCENT)));
                 }
+                let l2 = fit(l2, width, 2);
                 vec![Line::from(l1), Line::from(l2)]
             }
             Key::Sub(sid, aid) => {
@@ -851,16 +1110,27 @@ impl App {
                 let Some(sub) = s.subs.iter().find(|x| &x.id == aid) else { return vec![] };
                 let branch = if self.last_child.contains(key) { "└─" } else { "├─" };
                 let indent = "  ".repeat(sub.depth.saturating_sub(1) as usize);
-                vec![Line::from(vec![
-                    Span::styled(format!("   {indent}{branch} "), Style::default().fg(DIM)),
-                    Span::styled("● ", Style::default().fg(state_color(sub.state))),
-                    Span::styled(sub.description.clone(), Style::default()),
-                    Span::styled(format!("  {} · {}", sub.agent_type, ago(sub.mtime)), Style::default().fg(DIM)),
-                ])]
+                // Working subagents show what they are doing right now.
+                let meta = match (&sub.activity, sub.state) {
+                    (Some(a), State::Working | State::Waiting) => {
+                        Span::styled(format!("  {}", crate::transcript::truncate(a, 36)), Style::default().fg(ACCENT))
+                    }
+                    _ => Span::styled(format!("  {}", ago(sub.mtime)), Style::default().fg(DIM)),
+                };
+                vec![Line::from(fit(
+                    vec![
+                        Span::styled(format!("   {indent}{branch} "), Style::default().fg(DIM)),
+                        Span::styled("● ", Style::default().fg(state_color(sub.state))),
+                        Span::styled(sub.description.clone(), Style::default()),
+                        meta,
+                    ],
+                    width,
+                    2,
+                ))]
             }
             Key::Finished(sid) => {
                 let Some(s) = self.session(sid) else { return vec![] };
-                let n = s.subs.iter().filter(|x| !matches!(x.state, State::Working | State::Waiting)).count();
+                let n = s.subs.iter().filter(|x| !sub_visible(x)).count();
                 let open = self.open_finished.contains(sid);
                 let branch = if self.last_child.contains(key) && !open { "└─" } else { "├─" };
                 let word = if n == 1 { "subagent" } else { "subagents" };
@@ -874,7 +1144,10 @@ impl App {
                 let n = self.older_count();
                 vec![Line::from(vec![
                     Span::styled(if self.show_older { " ▾ " } else { " ▸ " }, Style::default().fg(ACCENT)),
-                    Span::styled(format!("{n} inactive sessions"), Style::default().fg(DIM).italic()),
+                    Span::styled(
+                        format!("{n} inactive {}", if n == 1 { "session" } else { "sessions" }),
+                        Style::default().fg(DIM).italic(),
+                    ),
                 ])]
             }
         }
@@ -886,7 +1159,7 @@ impl App {
 
     /// Quiet, or idle for a while, and not running inside kg.
     fn is_older(&self, s: &Session) -> bool {
-        const IDLE_HIDE: Duration = Duration::from_secs(30 * 60);
+        const IDLE_HIDE: Duration = Duration::from_secs(5 * 60);
         let idle_long = s.state == State::YourTurn
             && SystemTime::now().duration_since(s.mtime).unwrap_or_default() > IDLE_HIDE;
         (matches!(s.state, State::Quiet | State::Done) || idle_long) && self.pane(&s.id).is_none()
@@ -970,10 +1243,19 @@ impl App {
                 ]
             } else {
                 if self.sel == Some(Key::Older) {
-                    vec![
-                        Line::from(format!("  {} sessions have been quiet for a while.", self.older_count())).fg(DIM),
-                        Line::from("  Click the row or press Enter to show or hide them.").fg(DIM),
-                    ]
+                    let mut v = vec![
+                        Line::from("  Sessions idle for more than 5 minutes, or finished.").fg(DIM),
+                        Line::from("  Click the row or press Enter to show or hide them in the list.").fg(DIM),
+                        Line::from(""),
+                    ];
+                    for s in self.sessions.iter().filter(|s| self.is_older(s)) {
+                        v.push(Line::from(vec![
+                            Span::styled("  ● ", Style::default().fg(DIM)),
+                            Span::raw(s.title.clone()),
+                            Span::styled(format!("  {} ago · {}", ago(s.mtime), short_path(&s.cwd)), Style::default().fg(DIM)),
+                        ]));
+                    }
+                    v
                 } else {
                     vec![Line::from("  waiting for the first message…").fg(DIM)]
                 }
@@ -995,7 +1277,7 @@ impl App {
             .collect();
         f.render_widget(Paragraph::new(visible), inner);
         if self.scroll_top.is_some() {
-            let pct = if max_top == 0 { 100 } else { top * 100 / max_top };
+            let pct = (top * 100).checked_div(max_top).unwrap_or(100);
             self.live_button(f, area, &format!(" {pct}% · ↓ live "));
         }
     }
@@ -1031,7 +1313,15 @@ impl App {
             Some(Key::Session(id)) | Some(Key::Finished(id)) => {
                 let Some(s) = self.session(id) else { return Default::default() };
                 let m = model(&s.path).map(|m| format!("{m} · ")).unwrap_or_default();
-                (s.title.clone(), format!(" {m}{} output tokens · {} ", fmt_k(tokens(&s.path)), &s.id[..8]))
+                let name = match self.fork_of(id) {
+                    Some(f) => {
+                        let parent = self.session(&f.parent).map_or("session".into(), |p| p.title.clone());
+                        let task = if f.task.is_empty() { "side conversation" } else { &f.task };
+                        format!("⑂ {task} · fork of {parent}")
+                    }
+                    None => s.title.clone(),
+                };
+                (name, format!(" {m}{} output tokens · {} ", fmt_k(tokens(&s.path)), &s.id[..8]))
             }
             Some(Key::Sub(sid, aid)) => {
                 let Some(sub) = self.session(sid).and_then(|s| s.subs.iter().find(|x| &x.id == aid)) else {
@@ -1081,6 +1371,7 @@ impl App {
         let buttons = [
             (" New ", Action::New),
             (" Open ", Action::Open),
+            (" Fork ", Action::Fork),
             (" Close ", Action::Close),
             (if self.expand { " Collapse " } else { " Expand " }, Action::Expand),
             (" Help ", Action::Help),
@@ -1089,8 +1380,14 @@ impl App {
         for (label, act) in buttons {
             x = self.button(f, x, area.y, label, act, false) + 1;
         }
+        if matches!(&self.sel, Some(Key::Session(id)) if self.fork_of(id).is_some()) {
+            x = self.button(f, x, area.y, " ⇧ Send back ", Action::SendBack, true) + 1;
+        }
         let msg = match &self.status {
             Some((m, at)) if at.elapsed() < Duration::from_secs(4) => Line::from(format!(" {m}")).fg(GOLD),
+            _ if matches!(self.sel, Some(Key::Finished(_) | Key::Older)) => {
+                Line::from(" Enter or click: show / hide this group").fg(DIM)
+            }
             _ => Line::from(" ↑↓ select · Enter open · n new · x close · Tab terminal/log · ? help").fg(DIM),
         };
         f.render_widget(msg, Rect::new(x + 1, area.y, area.right().saturating_sub(x + 1), 1));
@@ -1106,19 +1403,25 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("  click left pane", "stop typing, back to the list"),
         ("  wheel", "scroll whatever is under the pointer"),
         ("  … +N lines", "click to show full tool output"),
+        ("  ▸ rows", "click to show folded subagents / sessions"),
         ("", ""),
         ("Keys", ""),
         ("  ↑ ↓", "select"),
         ("  Enter", "open: type into it / resume it inside kg"),
         ("  n", "new Claude session"),
+        ("  f", "fork: a copy with the same context, in parallel"),
+        ("  b", "send a fork's result back to its main session"),
         ("  x  x", "close a kg session"),
         ("  Tab", "switch Terminal / Log"),
         ("  PgUp PgDn · End", "scroll · back to live"),
         ("  e", "full / short tool output"),
         ("  Ctrl+Q", "while typing: back to the list"),
         ("  q  q", "quit"),
+        ("", ""),
+        ("Hooks", ""),
+        ("  kg hooks install", "exact states + desktop notifications"),
     ];
-    let w = 68.min(area.width);
+    let w = 70.min(area.width);
     let h = (rows.len() as u16 + 4).min(area.height);
     let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
     let lines: Vec<Line> = rows
@@ -1145,12 +1448,48 @@ fn draw_help(f: &mut Frame, area: Rect) {
 }
 
 /// Pad a line to the full width so the selection background spans the row.
+/// Shorten the span at `flex` (with "…") so the whole row fits in `width`,
+/// keeping the spans after it (state, age) visible.
+fn fit(mut spans: Vec<Span<'static>>, width: usize, flex: usize) -> Vec<Span<'static>> {
+    let total: usize = spans.iter().map(|s| s.width()).sum();
+    if total <= width || flex >= spans.len() {
+        return spans;
+    }
+    let others = total - spans[flex].width();
+    let room = width.saturating_sub(others);
+    if room >= 2 {
+        let text: String = spans[flex].content.to_string();
+        let mut out = String::new();
+        let mut w = 0;
+        for ch in text.chars() {
+            let cw = ch.width().unwrap_or(0);
+            if w + cw + 1 > room {
+                break;
+            }
+            out.push(ch);
+            w += cw;
+        }
+        out.push('…');
+        spans[flex].content = out.into();
+    } else {
+        spans.truncate(flex + 1);
+    }
+    spans
+}
+
 fn pad(mut l: Line<'static>, width: usize, selected: bool) -> Line<'static> {
     let used = l.width();
     if used < width {
         l.spans.push(Span::raw(" ".repeat(width - used)));
     }
     if selected { l.style(Style::default().bg(SEL_BG)) } else { l }
+}
+
+/// Running subagents, and ones that finished in the last two minutes, stay in
+/// view; older finished ones fold into "▸ N finished subagents".
+fn sub_visible(x: &crate::discovery::Sub) -> bool {
+    matches!(x.state, State::Working | State::Waiting)
+        || SystemTime::now().duration_since(x.mtime).unwrap_or_default() < Duration::from_secs(120)
 }
 
 fn state_color(s: State) -> Color {

@@ -25,9 +25,14 @@ pub struct Transcript {
     pub items: Vec<Item>,
     pub model: Option<String>,
     out_tokens: HashMap<String, u64>,
+    /// tool_use id -> tool name, to recognise whose result is whose.
+    tool_names: HashMap<String, String>,
     /// Bumped whenever `items` changes, for render caching.
     pub generation: u64,
 }
+
+/// Tools whose results are bookkeeping (e.g. "Async agent launched…"): one line is enough.
+const TERSE_RESULT_TOOLS: [&str; 4] = ["Agent", "Task", "SendMessage", "SubagentHandback"];
 
 impl Transcript {
     pub fn new(path: PathBuf) -> Self {
@@ -38,6 +43,7 @@ impl Transcript {
             items: Vec::new(),
             model: None,
             out_tokens: HashMap::new(),
+            tool_names: HashMap::new(),
             generation: 0,
         }
     }
@@ -109,8 +115,13 @@ impl Transcript {
                                 }
                             }
                             Some("tool_result") => {
+                                let mut text = content_text(&b["content"]);
+                                let tool = b["tool_use_id"].as_str().and_then(|id| self.tool_names.get(id));
+                                if tool.is_some_and(|t| TERSE_RESULT_TOOLS.contains(&t.as_str())) {
+                                    text = truncate(text.lines().next().unwrap_or("").trim(), 100);
+                                }
                                 self.items.push(Item::Result {
-                                    text: content_text(&b["content"]),
+                                    text,
                                     is_error: b["is_error"].as_bool().unwrap_or(false),
                                 });
                             }
@@ -146,6 +157,9 @@ impl Transcript {
                                 }
                             }
                             Some("tool_use") => {
+                                if let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) {
+                                    self.tool_names.insert(id.to_string(), name.to_string());
+                                }
                                 self.items.push(Item::Tool {
                                     name: b["name"].as_str().unwrap_or("?").to_string(),
                                     summary: tool_summary(&b["input"]),
@@ -228,12 +242,14 @@ pub enum Tail {
 pub struct TailInfo {
     pub tail: Tail,
     pub ai_title: Option<String>,
+    /// The tool call in flight, e.g. "Bash  cargo test" (only while working).
+    pub activity: Option<String>,
 }
 
 /// Read the last chunk of a JSONL file and classify it.
 pub fn read_tail(path: &Path) -> TailInfo {
     const CHUNK: u64 = 96 * 1024;
-    let mut info = TailInfo { tail: Tail::Empty, ai_title: None };
+    let mut info = TailInfo { tail: Tail::Empty, ai_title: None, activity: None };
     let Ok(mut f) = File::open(path) else { return info };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let start = len.saturating_sub(CHUNK);
@@ -268,6 +284,13 @@ pub fn read_tail(path: &Path) -> TailInfo {
                         if has_tool { Tail::PendingTool } else { Tail::Other }
                     }
                 };
+                let last_tool = v["message"]["content"].as_array().and_then(|a| {
+                    a.iter().rev().find(|b| b["type"] == "tool_use").map(|b| {
+                        let name = b["name"].as_str().unwrap_or("?");
+                        truncate(&format!("{name}  {}", tool_summary(&b["input"])), 80)
+                    })
+                });
+                info.activity = if info.tail == Tail::EndTurn { None } else { last_tool };
             }
             Some("user") if v.get("isMeta").and_then(Value::as_bool) != Some(true) => {
                 info.tail = Tail::Other;

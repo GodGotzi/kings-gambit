@@ -47,6 +47,8 @@ pub struct Sub {
     pub path: PathBuf,
     pub mtime: SystemTime,
     pub state: State,
+    /// Current tool call while working, from the transcript tail.
+    pub activity: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -61,7 +63,10 @@ pub struct Session {
 }
 
 pub fn projects_root() -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".claude").join("projects")
+    match std::env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("projects"),
+        _ => dirs::home_dir().unwrap_or_default().join(".claude").join("projects"),
+    }
 }
 
 /// Changed within this long counts as working.
@@ -120,7 +125,7 @@ impl Scanner {
                 out.push(self.session(id, path, mtime, subs));
             }
         }
-        out.sort_by(|a, b| b.mtime.cmp(&a.mtime));
+        out.sort_by_key(|s| std::cmp::Reverse(s.mtime));
         out
     }
 
@@ -181,7 +186,8 @@ impl Scanner {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or(Value::Null);
-        let tail = self.tail(&path, mtime).tail;
+        let tail_info = self.tail(&path, mtime);
+        let tail = tail_info.tail;
         let state = if meta["finished"].as_bool() == Some(true) || tail == Tail::EndTurn {
             State::Done
         } else {
@@ -195,6 +201,7 @@ impl Scanner {
             depth: meta["spawnDepth"].as_u64().unwrap_or(1),
             path,
             mtime,
+            activity: if state == State::Done { None } else { tail_info.activity },
             state,
         });
     }

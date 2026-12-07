@@ -35,17 +35,19 @@ running inside `kg`, its live **Terminal**.
 
 ## Quick start
 
-Requires the `claude` CLI on your `PATH`. Linux and macOS.
+Requires the `claude` CLI on your `PATH`. Linux is supported; macOS should work (no desktop
+notifications yet); on Windows use WSL2 for now.
 
 ```sh
-cargo install --path .          # installs `kg` into ~/.cargo/bin
-# or
-cargo build --release && cp target/release/kg ~/.local/bin/
+cargo install --git https://github.com/GodGotzi/kings-gambit   # installs `kg` into ~/.cargo/bin
 
 kg                              # open the board
 kg -C ~/code/myproj             # new sessions start in this directory
 kg -- --model opus              # pass extra args to every claude kg launches
 ```
+
+Full instructions per platform, environment variables and troubleshooting:
+**[docs/install.md](docs/install.md)**.
 
 Press `n` (or click **[New]**) to start a session, click its terminal to type into it, and press
 `Ctrl+Q` to step back out.
@@ -91,6 +93,8 @@ alacritty and most terminals).
 | `↑` / `↓`, `j`/`k` | Select                                                              |
 | `Enter`            | Open: focus a kg-run session's terminal, or resume a session from another terminal inside `kg` |
 | `n`                | New session in the launch directory                                 |
+| `f`                | Fork the selected session (see below)                               |
+| `b`                | Send a fork's result back to its main session                       |
 | `x`                | Close a kg-run session (press twice)                                |
 | `Tab`              | Switch Terminal / Log                                               |
 | `PgUp` / `PgDn`    | Scroll                                                              |
@@ -100,6 +104,20 @@ alacritty and most terminals).
 | `q`                | Quit (twice if sessions are running; they end when `kg` quits)      |
 
 Inside a terminal every key goes to Claude; `Ctrl+Q` (or `F12`) returns to the board.
+
+### Forks: a second agent with the same knowledge
+
+Press `f` (or click **Fork**) on a session to start a copy of it that shares its whole
+conversation and runs in parallel inside kg (`claude --resume <id> --fork-session`). Give it a
+task, or leave the task empty for an open side conversation, like `/btw` but able to do real
+work.
+
+- Forks are listed under their main session with a `⑂` marker and have their own terminal.
+- With hooks installed (`kg hooks install`), the main session is told about its forks: on your
+  next prompt, and right after a tool call when a fork finishes, Claude Code adds a short note to
+  its context with what each fork is doing and the finished fork's summary.
+- **Send back** (`b`) pastes a fork's result into the main session's input box for you to review
+  and send.
 
 ## States
 
@@ -115,13 +133,19 @@ Inside a terminal every key goes to Claude; `Ctrl+Q` (or `F12`) returns to the b
 
 ```sh
 kg                                # the TUI
-kg ls [--json]                    # list sessions and subagents
-kg tail <id-prefix> [-f] [-n N] [--full]
-                                  # print a transcript; -f follows, -n N last N items
-                                  # (default 40, 0 = all), --full disables truncation
+kg ls [--json] [--flat]           # list sessions and subagents
+      [--state S] [--session ID|self] [--match TEXT]
+kg tail <id> [-f] [-n N] [--full] [--json]
+                                  # print a transcript (-f follows)
+kg wait <id>... [--timeout SECS]  # block until agents finish (exit 0 done, 2 timeout)
+kg result <id> [--json]           # an agent's final answer
+kg hooks install|uninstall|status # Claude Code hooks: exact states, notifications, forks
 ```
 
-Global options: `--hours H` sets the history window (default 6), `-C/--dir DIR` sets where new
+Ids can be any unique prefix; `self` means the session the command runs in (Claude Code sets
+`CLAUDE_CODE_SESSION_ID` for its tools).
+
+Global options: `--hours H` sets the history window (default 6, `0` = no limit), `-C/--dir DIR` sets where new
 sessions start, and anything after `--` is passed through to `claude`.
 
 `kg ls --json` and `kg tail` are designed to be read by Claude itself, so an agent can keep an

@@ -3,13 +3,16 @@
 The `kg` CLI is installed. It reads Claude Code transcripts (read-only) and lets you see what
 your background subagents and other Claude sessions are doing:
 
-- `kg ls --json` lists recent sessions (`id`, `title`, `cwd`, `state`, `last_active_secs_ago`)
-  and their `subagents` (`id`, `agent_type`, `description`, `state`, ...).
+- `kg ls --session self --flat` lists your own session's subagents (id, type, description,
+  state, age). Add `--json` for objects with `id`, `session_id`, `description`, `state`, ...
   `state` is one of: working, needs input (likely a permission prompt), idle, done, inactive.
-  Add `--hours 24` to look further back.
-- `kg tail <id-prefix> -n 20` prints the last 20 transcript items of a session or subagent.
+  Filters: `--state done,needs-input`, `--match <text>`, `--session <id-prefix|self>`.
+  `kg ls --json` lists all recent sessions; `--hours 24` looks further back (`0` = no limit).
+- After launching background subagents: `kg wait <id>... --timeout 600` blocks until they are
+  done (exit 0), or exits 2 on timeout (run it again). Give that Bash call a 600000 ms timeout,
+  or use a smaller `--timeout`. Then `kg result <id>` prints each one's final answer.
+- `kg tail <id-prefix> -n 20` prints the last 20 transcript items (`--json` for JSON lines).
   Keep `-n` small; never use `-f` (it blocks).
-- If `$KG_SESSION` is set, it is your own session id.
 
 Use these to check on background subagents instead of guessing, and to see what sibling
 sessions in the same directory are working on before touching shared files.

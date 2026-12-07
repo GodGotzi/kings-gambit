@@ -107,16 +107,47 @@ fn now_ms() -> u64 {
 // ---------------------------------------------------------------- kg hook
 
 /// `kg hook`: read the hook JSON from stdin, append it to the event log, then
-/// call `crate::notify::on_event`. Must be fast, print nothing, never fail.
+/// call `crate::notify::on_event` and update forks (`crate::forks`). Must be
+/// fast and never fail. Prints nothing, except one JSON object
+/// (`hookSpecificOutput.additionalContext`) when a parent session should be
+/// told about its forks.
 pub fn run_hook() -> Result<()> {
     let input = read_stdin_capped();
     let Some(ev) = record(&events_path(), &input, now_ms()) else { return Ok(()) };
-    // notify must never take the hook down or write to stderr.
+    // notify/forks must never take the hook down or write to stderr.
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let _ = std::panic::catch_unwind(|| crate::notify::on_event(&ev));
+    let out = std::panic::catch_unwind(|| {
+        let last = if ev.event == "Stop" { input_str(&input, "last_assistant_message") } else { None };
+        crate::forks::on_hook_event(&ev, last.as_deref())
+    });
     std::panic::set_hook(prev);
+    if let Ok(Some(json)) = out {
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(json.as_bytes());
+        let _ = stdout.write_all(b"\n");
+        let _ = stdout.flush();
+    }
     Ok(())
+}
+
+/// A top-level string field of the raw hook input (salvaged if the JSON was
+/// cut at the stdin cap).
+fn input_str(input: &[u8], key: &str) -> Option<String> {
+    let found = match serde_json::from_slice::<Value>(input) {
+        Ok(v) => v.get(key).and_then(Value::as_str).map(str::to_owned),
+        Err(_) => salvage_key(&String::from_utf8_lossy(input), key),
+    };
+    found.filter(|s| !s.is_empty())
+}
+
+fn salvage_key(text: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let i = text.find(&pat)?;
+    let rest = text[i + pat.len()..].trim_start().strip_prefix(':')?;
+    let mut it = serde_json::Deserializer::from_str(rest.trim_start()).into_iter::<String>();
+    it.next()?.ok()
 }
 
 /// Read stdin, keeping at most STDIN_CAP bytes but draining the rest so the
@@ -218,12 +249,7 @@ fn salvage(input: &[u8]) -> Value {
         "reason",
         "error",
     ] {
-        let pat = format!("\"{k}\"");
-        let Some(i) = text.find(&pat) else { continue };
-        let rest = text[i + pat.len()..].trim_start();
-        let Some(rest) = rest.strip_prefix(':') else { continue };
-        let mut it = serde_json::Deserializer::from_str(rest.trim_start()).into_iter::<String>();
-        if let Some(Ok(val)) = it.next() {
+        if let Some(val) = salvage_key(&text, k) {
             m.insert(k.into(), Value::String(val));
         }
     }
@@ -878,6 +904,17 @@ mod tests {
         let e = record(&p, &big, 4).unwrap();
         assert_eq!((e.event.as_str(), e.session_id.as_str()), ("PostToolUse", "s9"));
         assert_eq!(e.tool_name.as_deref(), Some("Read"));
+    }
+
+    #[test]
+    fn input_str_reads_and_salvages() {
+        let full = hook_input("Stop", "s", json!({"last_assistant_message": "Done: fixed \"x\"", "stop_hook_active": false}));
+        assert_eq!(input_str(&full, "last_assistant_message").as_deref(), Some("Done: fixed \"x\""));
+        assert_eq!(input_str(&full, "missing"), None);
+        let mut cut = hook_input("Stop", "s", json!({"last_assistant_message": "summary", "zz": "y".repeat(500)}));
+        cut.truncate(cut.len() - 50);
+        assert_eq!(input_str(&cut, "last_assistant_message").as_deref(), Some("summary"));
+        assert_eq!(input_str(br#"{"last_assistant_message":""}"#, "last_assistant_message"), None);
     }
 
     #[test]
