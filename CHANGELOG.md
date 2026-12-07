@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Files panel under the session list: the selected session's project tree with git status and
   `+N −M` line counts per file and folder (`t` focuses it, **Files** button toggles it, `c` shows
   only changed files, `n` jumps to the next change).
+- The Files panel also works outside a git repository: in a parent folder of several repos it shows
+  one tree with each repo's status and line counts (diffs open in the repo that owns the file), and
+  in a folder without git it shows a plain tree with collapsible folders. `.gitignore` files
+  (and the global git ignore) are honoured everywhere; `.git` and `node_modules` are always skipped.
 - Diff tab next to Terminal and Log: the file's diff against `HEAD` with line numbers and word-level
   highlights, refreshed every 2 s, unified or side by side (`s`), hunk navigation with `n` / `p`,
   `Esc` closes it.

@@ -41,6 +41,7 @@ pub struct Entry {
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub root: PathBuf,
+    /// True when git information (status, line counts) is available for at least one repository.
     pub is_repo: bool,
     /// Complete project tree, dirs first then name, depth-first (parent precedes children).
     pub entries: Vec<Entry>,
@@ -229,19 +230,16 @@ fn diff_base(root: &Path) -> Option<String> {
     (!h.is_empty()).then_some(h)
 }
 
-fn collect(root: &Path) -> Snapshot {
-    let mut snap = Snapshot {
-        root: root.to_path_buf(),
-        ..Snapshot::default()
-    };
-    let Some(prefix) = git(root, &["rev-parse", "--show-prefix"]) else {
-        return snap;
-    };
-    let prefix = text(&prefix).trim().to_string();
-    let Some(listed) = git(root, &["ls-files", "-co", "--exclude-standard", "-z"]) else {
-        return snap;
-    };
-    snap.is_repo = true;
+/// Most git repositories whose status is read below a folder that is not a repo itself.
+const MAX_REPOS: usize = 40;
+
+/// Files of the repository containing `root` (paths relative to `root`) with status and line
+/// counts, or `None` when `root` is not inside a git repository.
+fn repo_files(root: &Path) -> Option<BTreeMap<String, FileInfo>> {
+    let prefix = text(&git(root, &["rev-parse", "--show-prefix"])?)
+        .trim()
+        .to_string();
+    let listed = git(root, &["ls-files", "-co", "--exclude-standard", "-z"])?;
 
     let statuses = git(root, &["status", "--porcelain=v2", "-z", "-uall"])
         .map(|o| parse_porcelain_v2(&o))
@@ -290,6 +288,87 @@ fn collect(root: &Path) -> Snapshot {
             f.binary = bin;
         }
     }
+    Some(files)
+}
+
+/// Plain directory tree below `root` for folders that are not inside a git repository: every
+/// file that `.gitignore` files (and the global git ignore) do not exclude, plus the repositories
+/// found on the way (relative '/'-separated paths), whose status and line counts get overlaid.
+fn walk_tree(root: &Path) -> (BTreeMap<String, FileInfo>, Vec<String>) {
+    let mut files = BTreeMap::new();
+    let mut repos = Vec::new();
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .require_git(false)
+        .follow_links(false)
+        .filter_entry(|e| e.file_name() != ".git" && e.file_name() != "node_modules")
+        .build();
+    for ent in walker.flatten() {
+        if files.len() >= MAX_ENTRIES {
+            break;
+        }
+        let Ok(rel) = ent.path().strip_prefix(root) else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        match ent.file_type() {
+            Some(t) if t.is_dir() => {
+                if repos.len() < MAX_REPOS && ent.path().join(".git").exists() {
+                    repos.push(rel);
+                }
+            }
+            Some(t) if t.is_file() => {
+                files.insert(rel, FileInfo::default());
+            }
+            _ => {}
+        }
+    }
+    (files, repos)
+}
+
+/// The repository that holds `path` and the path relative to it. Inside a repo that is `root`
+/// itself; in a parent folder of several repos it is the nearest ancestor containing `.git`.
+fn resolve_repo(root: &Path, path: &str) -> (PathBuf, String) {
+    if git(root, &["rev-parse", "--show-prefix"]).is_some() {
+        return (root.to_path_buf(), path.to_string());
+    }
+    let mut dir = Path::new(path).parent();
+    while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
+        if root.join(d).join(".git").exists() {
+            let rel = Path::new(path)
+                .strip_prefix(d)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| path.to_string());
+            return (root.join(d), rel);
+        }
+        dir = d.parent();
+    }
+    (root.to_path_buf(), path.to_string())
+}
+
+fn collect(root: &Path) -> Snapshot {
+    let mut snap = Snapshot {
+        root: root.to_path_buf(),
+        ..Snapshot::default()
+    };
+    // Inside a repository: its own file list. Elsewhere: a plain tree (honouring .gitignore),
+    // with the status of every repository found below overlaid.
+    let files = if let Some(f) = repo_files(root) {
+        snap.is_repo = true;
+        f
+    } else {
+        let (mut all, repos) = walk_tree(root);
+        for rel in repos {
+            if let Some(f) = repo_files(&root.join(&rel)) {
+                snap.is_repo = true;
+                all.extend(f.into_iter().map(|(p, i)| (format!("{rel}/{p}"), i)));
+            }
+        }
+        all
+    };
 
     snap.entries = build_tree(files.into_iter().collect());
     for e in snap.entries.iter().filter(|e| !e.is_dir) {
@@ -515,6 +594,13 @@ fn flatten(node: &Node, prefix: &str, out: &mut Vec<Entry>) {
 /// Diff of one file against HEAD (staged and unstaged combined). Untracked
 /// files are shown as all additions. Blocking, intended for single files.
 pub fn file_diff(root: &Path, path: &str) -> FileDiff {
+    let (repo, rel) = resolve_repo(root, path);
+    let mut d = repo_file_diff(&repo, &rel);
+    d.path = path.to_string();
+    d
+}
+
+fn repo_file_diff(root: &Path, path: &str) -> FileDiff {
     let empty = || FileDiff {
         path: path.to_string(),
         ..FileDiff::default()
@@ -924,7 +1010,8 @@ mod tests {
         // Only assert when the temp dir is not itself inside some repo.
         if git(&t.0, &["rev-parse", "--show-prefix"]).is_none() {
             let s = collect(&t.0);
-            assert!(!s.is_repo && s.entries.is_empty());
+            assert!(!s.is_repo);
+            assert_eq!(find(&s, "a.txt").status, None);
         }
     }
 
@@ -1000,6 +1087,84 @@ mod tests {
         let b2 = find(&s2, "b.txt");
         assert_eq!(b2.added + b2.removed, 2);
         assert!(s2.entries.iter().all(|e| e.path != "a.txt"));
+    }
+
+    #[test]
+    fn parent_folder_of_several_repos() {
+        if !have_git() {
+            return;
+        }
+        let t = TempDir::new("multi");
+        let d = &t.0;
+        for name in ["api", "web/app"] {
+            let r = d.join(name);
+            std::fs::create_dir_all(&r).unwrap();
+            run(&r, &["init", "-q"]);
+            write(&r, "src/main.rs", "one\n");
+            run(&r, &["add", "."]);
+            run(&r, &["commit", "-q", "-m", "init"]);
+        }
+        write(d, "api/src/main.rs", "one\ntwo\nthree\n");
+        write(d, "web/app/new.txt", "x\ny\n");
+        write(d, "stray.txt", "not in a repo\n");
+        write(d, ".gitignore", "skipme/\n");
+        write(d, "skipme/big.bin", "x");
+        write(d, "docs/readme.md", "hi\n");
+        std::fs::create_dir_all(d.join("node_modules/dep/.git")).unwrap();
+
+        let s = collect(d);
+        assert!(s.is_repo);
+        assert_eq!(find(&s, "api/src/main.rs").added, 2);
+        assert_eq!(find(&s, "web/app/new.txt").status, Some(Status::Untracked));
+        assert_eq!(find(&s, "web").added, 2);
+        assert!(
+            s.entries
+                .iter()
+                .all(|e| !e.path.starts_with("node_modules"))
+        );
+        // A plain file outside any repo is listed (without status); ignored paths are not.
+        assert_eq!(find(&s, "stray.txt").status, None);
+        assert!(s.entries.iter().all(|e| e.path != "skipme/big.bin"));
+        assert_eq!(find(&s, "docs/readme.md").status, None);
+        assert_eq!(s.total_files_changed, 2);
+
+        // The diff is routed to the repository that owns the file.
+        let df = file_diff(d, "api/src/main.rs");
+        assert_eq!(df.path, "api/src/main.rs");
+        assert_eq!(df.hunks.len(), 1);
+        let un = file_diff(d, "web/app/new.txt");
+        assert_eq!(un.hunks[0].lines.len(), 2);
+    }
+
+    #[test]
+    fn plain_folder_without_git_is_a_tree() {
+        let t = TempDir::new("nogit");
+        let d = &t.0;
+        write(d, "src/lib.rs", "a\n");
+        write(d, "README.md", "r\n");
+        write(d, ".gitignore", "*.log\nbuild/\n");
+        write(d, "run.log", "noise");
+        write(d, "build/out.o", "x");
+        write(d, "src/deep/mod.rs", "m\n");
+        let s = collect(d);
+        assert!(!s.is_repo);
+        for p in [
+            "src",
+            "src/lib.rs",
+            "src/deep/mod.rs",
+            "README.md",
+            ".gitignore",
+        ] {
+            let e = find(&s, p);
+            assert!(e.status.is_none());
+        }
+        assert!(find(&s, "src").is_dir);
+        assert!(
+            s.entries
+                .iter()
+                .all(|e| e.path != "run.log" && !e.path.starts_with("build"))
+        );
+        assert_eq!(s.total_files_changed, 0);
     }
 
     #[test]

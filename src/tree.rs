@@ -618,8 +618,6 @@ pub fn draw(
     let msg = if snap.entries.is_empty() {
         Some(if snap.root.as_os_str().is_empty() {
             "no session selected"
-        } else if !snap.is_repo {
-            "not a git repository"
         } else {
             "no files"
         })
@@ -898,9 +896,6 @@ mod tests {
         nr.entries.clear();
         let (out, _) = render(30, 3, &mut TreeState::new(), &nr);
         assert!(out.contains("no files"));
-        nr.is_repo = false;
-        let (out, _) = render(30, 3, &mut TreeState::new(), &nr);
-        assert!(out.contains("not a git repository"));
     }
 
     #[test]
