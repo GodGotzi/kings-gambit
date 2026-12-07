@@ -238,8 +238,8 @@ fn diff_base(root: &Path) -> Option<String> {
 
 /// Most git repositories whose status is read below a folder that is not a repo itself.
 const MAX_REPOS: usize = 40;
-/// Deepest level of a plain (non-repo) tree.
-const MAX_TREE_DEPTH: usize = 12;
+/// Subfolder levels scanned in a plain (non-repo) tree.
+const MAX_TREE_DEPTH: usize = 4;
 
 /// Files of the repository containing `root` (paths relative to `root`) with status and line
 /// counts, or `None` when `root` is not inside a git repository.
@@ -303,12 +303,11 @@ fn repo_files(root: &Path) -> Option<BTreeMap<String, FileInfo>> {
 const SHOWN_HIDDEN_DIRS: &[&str] = &[".github", ".gitlab", ".vscode", ".devcontainer", ".claude"];
 
 /// One walk of the tree down to `depth` levels (files, repositories, folders at exactly `depth`).
-/// Stops early once more than `MAX_ENTRIES` files were seen (`over` is then set).
+/// Stops once more than `MAX_ENTRIES` files were seen, as a safety net for very wide folders.
 struct Walked {
     files: BTreeMap<String, FileInfo>,
     repos: Vec<String>,
     edge_dirs: Vec<String>,
-    over: bool,
 }
 
 fn walk_to(root: &Path, depth: usize) -> Walked {
@@ -316,7 +315,6 @@ fn walk_to(root: &Path, depth: usize) -> Walked {
         files: BTreeMap::new(),
         repos: Vec::new(),
         edge_dirs: Vec::new(),
-        over: false,
     };
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
@@ -337,7 +335,6 @@ fn walk_to(root: &Path, depth: usize) -> Walked {
         .build();
     for ent in walker.flatten() {
         if w.files.len() > MAX_ENTRIES {
-            w.over = true;
             break;
         }
         let Ok(rel) = ent.path().strip_prefix(root) else {
@@ -369,36 +366,16 @@ fn walk_to(root: &Path, depth: usize) -> Walked {
 /// file that `.gitignore` files (and the global git ignore) do not exclude, plus the repositories
 /// found on the way (relative '/'-separated paths), whose status and line counts get overlaid.
 ///
-/// Levels are scanned one by one until the tree would exceed `MAX_ENTRIES` files, so shallow
-/// folders always show (e.g. in a home directory); folders cut off at the last level get a `…`
-/// entry. Hidden folders such as `.cache` are skipped.
+/// Only `MAX_TREE_DEPTH` levels of subfolders are scanned (a home directory has endless depth);
+/// a folder at the last level that has more inside gets a `…` entry. Repositories show all their
+/// files regardless of depth. Hidden folders such as `.cache` are skipped.
 fn walk_tree(root: &Path) -> (BTreeMap<String, FileInfo>, Vec<String>) {
-    let mut best: Option<Walked> = None;
-    let mut cut = false;
-    for depth in 1..=MAX_TREE_DEPTH {
-        let w = walk_to(root, depth);
-        if w.over {
-            cut = true;
-            if best.is_none() {
-                best = Some(w);
-            }
-            break;
-        }
-        let grew = best.as_ref().is_none_or(|b| w.files.len() > b.files.len());
-        let done = !grew && best.is_some();
-        best = Some(w);
-        if done {
-            break;
-        }
-        if depth == MAX_TREE_DEPTH {
-            cut = true;
-        }
-    }
-    let Some(mut w) = best else {
-        return (BTreeMap::new(), Vec::new());
-    };
-    if cut {
-        for d in &w.edge_dirs {
+    let mut w = walk_to(root, MAX_TREE_DEPTH);
+    for d in std::mem::take(&mut w.edge_dirs) {
+        let has_content = std::fs::read_dir(root.join(&d))
+            .is_ok_and(|mut rd| rd.any(|e| e.is_ok_and(|e| e.file_name() != ".git")));
+        // Repositories list their own files, so only plain folders need the marker.
+        if has_content && !w.repos.contains(&d) {
             w.files.entry(format!("{d}/…")).or_default();
         }
     }
@@ -1223,11 +1200,15 @@ mod tests {
         write(d, "build/out.o", "x");
         write(d, "src/deep/mod.rs", "m\n");
         write(d, ".cache/junk.bin", "j");
+        write(d, "a/b/c/d/e/too_deep.txt", "x");
         write(d, ".github/ci.yml", "on: push\n");
         let s = collect(d);
         assert!(!s.is_repo);
         assert!(s.entries.iter().all(|e| !e.path.starts_with(".cache")));
         find(&s, ".github/ci.yml");
+        // Only a few levels deep; the cut-off folder gets a marker.
+        assert!(s.entries.iter().all(|e| !e.path.ends_with("too_deep.txt")));
+        find(&s, "a/b/c/d/…");
         for p in [
             "src",
             "src/lib.rs",

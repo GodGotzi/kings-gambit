@@ -18,8 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one tree with each repo's status and line counts (diffs open in the repo that owns the file), and
   in a folder without git it shows a plain tree with collapsible folders. `.gitignore` files
   (and the global git ignore) are honoured everywhere; `.git`, `node_modules` and hidden folders such
-  as `.cache` are skipped. Large trees (a home directory) are scanned level by level, so top-level
-  folders always show; folders cut off at the 20,000-file limit get a `…` entry.
+  as `.cache` are skipped. Plain trees go at most 4 subfolder levels deep (so a home directory
+  stays usable); a folder cut off there gets a `…` entry. Repositories show all their files.
 - Diff tab next to Terminal and Log: the file's diff against `HEAD` with line numbers and word-level
   highlights, refreshed every 2 s, unified or side by side (`s`), hunk navigation with `n` / `p`,
   `Esc` closes it.
