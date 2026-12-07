@@ -1,0 +1,15 @@
+## Monitoring agents with `kg` (King's Gambit)
+
+The `kg` CLI is installed. It reads Claude Code transcripts (read-only) and lets you see what
+your background subagents and other Claude sessions are doing:
+
+- `kg ls --json` lists recent sessions (`id`, `title`, `cwd`, `state`, `last_active_secs_ago`)
+  and their `subagents` (`id`, `agent_type`, `description`, `state`, ...).
+  `state` is one of: working, needs input (likely a permission prompt), idle, done, inactive.
+  Add `--hours 24` to look further back.
+- `kg tail <id-prefix> -n 20` prints the last 20 transcript items of a session or subagent.
+  Keep `-n` small; never use `-f` (it blocks).
+- If `$KG_SESSION` is set, it is your own session id.
+
+Use these to check on background subagents instead of guessing, and to see what sibling
+sessions in the same directory are working on before touching shared files.
