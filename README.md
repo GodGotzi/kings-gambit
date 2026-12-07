@@ -50,6 +50,25 @@ kg -- --model opus              # pass extra args to every claude kg launches
 Press `n` (or click **[New]**) to start a session, click its terminal to type into it, and press
 `Ctrl+Q` to step back out.
 
+### Hooks and notifications (recommended)
+
+```sh
+kg hooks install      # registers `kg hook` in ~/.claude/settings.json (backup written first)
+kg hooks status
+kg hooks uninstall    # removes only kg's entries
+```
+
+With hooks installed, Claude Code tells `kg` about every event directly, so:
+
+- **States are exact and instant.** `needs input` means Claude really is showing a permission
+  prompt or waiting for you, with its message shown in the list.
+- **Desktop notifications** pop up when a session needs you (via `notify-send`). Clicking one
+  focuses the kg window (on Hyprland) and selects that session. No notification is sent for the
+  session you are currently typing into.
+
+Environment: `KG_NOTIFY=0` turns notifications off; `KG_NOTIFY_STOP=1` also notifies when Claude
+finishes a turn. Sessions started before installing need a restart to pick up the hooks.
+
 ## Controls
 
 **Mouse**
@@ -87,7 +106,7 @@ Inside a terminal every key goes to Claude; `Ctrl+Q` (or `F12`) returns to the b
 | State         | Marker  | Meaning                                                                |
 |---------------|---------|------------------------------------------------------------------------|
 | `working`     | green ● | Transcript is changing right now                                       |
-| `needs input` | gold ●  | Asked for a tool and has been quiet for >6s; often a permission prompt |
+| `needs input` | gold ●  | Waiting for you: exact with hooks; otherwise a pending tool quiet >6s  |
 | `idle`        | cyan ●  | Finished its turn; waiting for you                                     |
 | `done`        | gray ●  | Subagent reported completion                                           |
 | `inactive`    | dim ●   | Nothing for a while, and not finished                                  |
@@ -117,16 +136,15 @@ eye on its own background subagents or sibling sessions. See
   `<session>/subagents/agent-<id>.jsonl` with a `.meta.json` beside each. `kg` polls these
   files and tails them. It is strictly **read-only**: it never modifies them. Sessions started
   in other terminals show up too.
-- **State.** Inferred from file modification time and the last transcript entry
-  (end of turn, pending tool call, completion).
+- **State.** From Claude Code hook events when `kg hooks install` was run (`kg hook` appends each
+  event to `~/.local/state/kg/events.jsonl`, which the TUI tails). Without hooks, inferred from
+  file modification time and the last transcript entry.
 - **Embedded terminals.** New sessions run as `claude --session-id <uuid>` on a pseudo-terminal
   owned by `kg`; resume uses `claude --resume <id>`. `KG_CLAUDE` overrides the `claude` binary,
   and `KG_SESSION` is set in the child's environment. Sessions run by `kg` end when `kg` quits.
 
 ## Roadmap
 
-- Hooks-based instant events (`SubagentStart`/`SubagentStop`, `Notification`) instead of polling
-- Desktop notifications when an agent needs input
 - Send a prompt to an agent straight from the board
 - A git worktree per session
 - Cost / usage panel

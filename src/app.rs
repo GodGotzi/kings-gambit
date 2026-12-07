@@ -2,6 +2,8 @@
 //! terminal or transcript on the right. Everything works by keyboard and mouse.
 
 use crate::discovery::{ago, short_path, Scanner, Session, State};
+use crate::hooks::{self, EventLog, HookState};
+use crate::notify;
 use crate::pane::Pane;
 use crate::transcript::{Item, Transcript};
 use anyhow::Result;
@@ -35,6 +37,10 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 enum Key {
     Session(String),
     Sub(String, String),
+    /// Collapsible row holding a session's finished subagents.
+    Finished(String),
+    /// Collapsible row holding sessions that have gone quiet.
+    Older,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -83,6 +89,10 @@ struct App {
     sessions: Vec<Session>,
     panes: Vec<Pane>,
     rows: Vec<Key>,
+    /// Rows drawn with "└─" (last visible child of their session).
+    last_child: HashSet<Key>,
+    open_finished: HashSet<String>,
+    show_older: bool,
     sel: Option<Key>,
     list_offset: usize,
     keep_sel_visible: bool,
@@ -102,7 +112,15 @@ struct App {
     term_size: (u16, u16),
     last_scan: Instant,
     quit: bool,
+    /// Claude Code hook events (exact states), if `kg hooks install` was run.
+    events: EventLog,
+    hook_states: HashMap<String, (HookState, SystemTime, Option<String>)>,
+    hooks_on: bool,
+    last_active_write: Instant,
 }
+
+/// A hook state older than this, with no other sign of life, is not trusted.
+const HOOK_STALE: Duration = Duration::from_secs(30 * 60);
 
 struct RenderCache {
     path: PathBuf,
@@ -117,7 +135,12 @@ pub fn run(window: Duration, dir: PathBuf, claude_args: Vec<String>) -> Result<(
     let mut terminal = ratatui::init();
     let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
     let mut out = std::io::stdout();
-    let _ = execute!(out, EnableBracketedPaste, EnableMouseCapture);
+    let _ = execute!(
+        out,
+        EnableBracketedPaste,
+        EnableMouseCapture,
+        crossterm::terminal::SetTitle(notify::WINDOW_TITLE)
+    );
     if enhanced {
         let _ = execute!(
             out,
@@ -143,6 +166,9 @@ impl App {
             sessions: Vec::new(),
             panes: Vec::new(),
             rows: Vec::new(),
+            last_child: HashSet::new(),
+            open_finished: HashSet::new(),
+            show_older: false,
             sel: None,
             list_offset: 0,
             keep_sel_visible: true,
@@ -162,16 +188,30 @@ impl App {
             term_size: (40, 120),
             last_scan: Instant::now() - Duration::from_secs(60),
             quit: false,
+            events: EventLog::new(),
+            hook_states: HashMap::new(),
+            hooks_on: hooks::is_installed(&hooks::claude_settings_path()),
+            last_active_write: Instant::now() - Duration::from_secs(60),
         };
+        app.poll_events();
         app.rescan();
         app
     }
 
     fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         while !self.quit {
-            if self.last_scan.elapsed() > Duration::from_millis(1500) {
+            // Hook events make the list update the moment something happens.
+            if self.poll_events() || self.last_scan.elapsed() > Duration::from_millis(1500) {
                 self.rescan();
             }
+            if let Some(id) = notify::take_focus_request() {
+                self.rescan();
+                if self.session(&id).is_some() {
+                    self.mode = Mode::Browse;
+                    self.select(Key::Session(id));
+                }
+            }
+            self.mark_active();
             for p in &mut self.panes {
                 p.poll_exit();
             }
@@ -200,6 +240,45 @@ impl App {
 
     // ---------- model ----------
 
+    /// Read new hook events; true if any arrived.
+    fn poll_events(&mut self) -> bool {
+        let evs = self.events.poll();
+        for ev in &evs {
+            hooks::apply(&mut self.hook_states, ev);
+        }
+        !evs.is_empty()
+    }
+
+    /// While typing into a session, tell `kg hook` not to notify about it.
+    fn mark_active(&mut self) {
+        if self.mode != Mode::Terminal || self.last_active_write.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_active_write = Instant::now();
+        if let Some(id) = self.sel_session_id() {
+            let path = notify::active_path();
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, id);
+        }
+    }
+
+    /// Prefer the exact state from hooks over the transcript-based guess.
+    fn apply_hook_state(&self, s: &mut Session) {
+        let Some((st, ts, _)) = self.hook_states.get(&s.id) else { return };
+        let age = SystemTime::now().duration_since(*ts).unwrap_or_default();
+        let subs_working = s.subs.iter().any(|x| x.state == State::Working);
+        s.state = match st {
+            HookState::NeedsInput => State::Waiting,
+            _ if subs_working => State::Working,
+            HookState::Working if age < HOOK_STALE || s.state == State::Working => State::Working,
+            HookState::Working => s.state,
+            HookState::Idle => State::YourTurn,
+            HookState::Ended => State::Quiet,
+        };
+    }
+
     fn rescan(&mut self) {
         self.last_scan = Instant::now();
         let owned: Vec<String> = self.panes.iter().map(|p| p.session_id.clone()).collect();
@@ -220,17 +299,71 @@ impl App {
             }
         }
         sessions.extend(found);
+        for s in &mut sessions {
+            self.apply_hook_state(s);
+        }
         self.sessions = sessions;
-        self.rows.clear();
-        for s in &self.sessions {
-            self.rows.push(Key::Session(s.id.clone()));
-            for sub in &s.subs {
-                self.rows.push(Key::Sub(s.id.clone(), sub.id.clone()));
+        self.rebuild_rows();
+    }
+
+    /// Lay out the list: live sessions with their running subagents first;
+    /// finished subagents and quiet sessions fold into one row each.
+    fn rebuild_rows(&mut self) {
+        let mut rows = Vec::new();
+        let mut last = HashSet::new();
+        let is_older = |s: &Session| self.is_older(s);
+        let (live, older): (Vec<&Session>, Vec<&Session>) = self.sessions.iter().partition(|s| !is_older(s));
+        let mut push = |s: &Session, rows: &mut Vec<Key>| {
+            rows.push(Key::Session(s.id.clone()));
+            let (active, finished): (Vec<_>, Vec<_>) =
+                s.subs.iter().partition(|x| matches!(x.state, State::Working | State::Waiting));
+            let mut children: Vec<Key> = active.iter().map(|x| Key::Sub(s.id.clone(), x.id.clone())).collect();
+            if !finished.is_empty() {
+                children.push(Key::Finished(s.id.clone()));
+                if self.open_finished.contains(&s.id) {
+                    children.extend(finished.iter().map(|x| Key::Sub(s.id.clone(), x.id.clone())));
+                }
+            }
+            if let Some(k) = children.last() {
+                last.insert(k.clone());
+            }
+            rows.extend(children);
+        };
+        for s in live {
+            push(s, &mut rows);
+        }
+        if !older.is_empty() {
+            rows.push(Key::Older);
+            if self.show_older {
+                for s in older {
+                    push(s, &mut rows);
+                }
             }
         }
+        self.rows = rows;
+        self.last_child = last;
         if self.sel.as_ref().is_none_or(|k| !self.rows.contains(k)) {
-            self.sel = self.rows.first().cloned();
+            // A hidden subagent's place is taken by its session.
+            let parent = match &self.sel {
+                Some(Key::Sub(s, _)) | Some(Key::Finished(s)) => Some(Key::Session(s.clone())),
+                _ => None,
+            };
+            self.sel = parent.filter(|p| self.rows.contains(p)).or_else(|| self.rows.first().cloned());
         }
+    }
+
+    fn toggle_group(&mut self) -> bool {
+        match self.sel.clone() {
+            Some(Key::Finished(id)) => {
+                if !self.open_finished.remove(&id) {
+                    self.open_finished.insert(id);
+                }
+            }
+            Some(Key::Older) => self.show_older = !self.show_older,
+            _ => return false,
+        }
+        self.rebuild_rows();
+        true
     }
 
     fn session(&self, id: &str) -> Option<&Session> {
@@ -243,8 +376,8 @@ impl App {
 
     fn sel_session_id(&self) -> Option<String> {
         match &self.sel {
-            Some(Key::Session(s)) | Some(Key::Sub(s, _)) => Some(s.clone()),
-            None => None,
+            Some(Key::Session(s)) | Some(Key::Sub(s, _)) | Some(Key::Finished(s)) => Some(s.clone()),
+            _ => None,
         }
     }
 
@@ -267,12 +400,12 @@ impl App {
 
     fn transcript_path(&self) -> Option<PathBuf> {
         match &self.sel {
-            Some(Key::Session(s)) => {
+            Some(Key::Session(s)) | Some(Key::Finished(s)) => {
                 let p = &self.session(s)?.path;
                 (!p.as_os_str().is_empty()).then(|| p.clone())
             }
             Some(Key::Sub(s, a)) => Some(self.session(s)?.subs.iter().find(|x| &x.id == a)?.path.clone()),
-            None => None,
+            _ => None,
         }
     }
 
@@ -376,6 +509,9 @@ impl App {
 
     /// Enter / double-click: type into a kg session, or bring an outside session into kg.
     fn open(&mut self) {
+        if self.toggle_group() {
+            return;
+        }
         match self.sel.clone() {
             Some(Key::Session(id)) => {
                 if self.pane(&id).is_some_and(|p| p.exited.is_none()) {
@@ -394,7 +530,7 @@ impl App {
                 self.launch(dir, Some(id));
             }
             Some(Key::Sub(..)) => self.flash("subagents are read-only: their log is shown on the right"),
-            None => {}
+            _ => {}
         }
     }
 
@@ -547,7 +683,10 @@ impl App {
                             .is_some_and(|(t, prev)| *prev == k && t.elapsed() < DOUBLE_CLICK);
                         self.select(k.clone());
                         self.keep_sel_visible = false;
-                        if double {
+                        if matches!(k, Key::Finished(_) | Key::Older) {
+                            self.toggle_group();
+                            self.last_click = None;
+                        } else if double {
                             self.last_click = None;
                             self.act(Action::Open);
                         } else {
@@ -610,8 +749,13 @@ impl App {
             spans.push(Span::styled(format!("{waiting} needs input   "), Style::default().fg(GOLD).bold()));
         }
         f.render_widget(Line::from(spans), area);
-        let dir = format!("{} ", short_path(&self.launch_dir.to_string_lossy()));
-        f.render_widget(Line::from(dir).fg(DIM).right_aligned(), area);
+        let hooks = if self.hooks_on {
+            Span::styled("hooks on  ", Style::default().fg(Color::Green))
+        } else {
+            Span::styled("hooks off: run kg hooks install  ", Style::default().fg(GOLD))
+        };
+        let dir = Span::styled(format!("{} ", short_path(&self.launch_dir.to_string_lossy())), Style::default().fg(DIM));
+        f.render_widget(Line::from(vec![hooks, dir]).right_aligned(), area);
     }
 
     fn draw_list(&mut self, f: &mut Frame, area: Rect) {
@@ -682,9 +826,15 @@ impl App {
                 if self.needs_input(s) && s.state != State::Waiting {
                     l1.push(Span::styled("  needs input", Style::default().fg(GOLD)));
                 }
+                let label = match self.hook_states.get(id) {
+                    Some((HookState::NeedsInput, _, Some(msg))) if s.state == State::Waiting => {
+                        crate::transcript::truncate(msg, 48)
+                    }
+                    _ => state_label(s.state),
+                };
                 let mut l2 = vec![
                     Span::raw("   "),
-                    Span::styled(state_label(s.state), Style::default().fg(state_color(s.state))),
+                    Span::styled(label, Style::default().fg(state_color(s.state))),
                     Span::styled(
                         if s.cwd.is_empty() { format!(" · {}", ago(s.mtime)) } else { format!(" · {} · {}", ago(s.mtime), short_path(&s.cwd)) },
                         Style::default().fg(DIM),
@@ -698,9 +848,8 @@ impl App {
             }
             Key::Sub(sid, aid) => {
                 let Some(s) = self.session(sid) else { return vec![] };
-                let Some(i) = s.subs.iter().position(|x| &x.id == aid) else { return vec![] };
-                let sub = &s.subs[i];
-                let branch = if i + 1 == s.subs.len() { "└─" } else { "├─" };
+                let Some(sub) = s.subs.iter().find(|x| &x.id == aid) else { return vec![] };
+                let branch = if self.last_child.contains(key) { "└─" } else { "├─" };
                 let indent = "  ".repeat(sub.depth.saturating_sub(1) as usize);
                 vec![Line::from(vec![
                     Span::styled(format!("   {indent}{branch} "), Style::default().fg(DIM)),
@@ -709,7 +858,38 @@ impl App {
                     Span::styled(format!("  {} · {}", sub.agent_type, ago(sub.mtime)), Style::default().fg(DIM)),
                 ])]
             }
+            Key::Finished(sid) => {
+                let Some(s) = self.session(sid) else { return vec![] };
+                let n = s.subs.iter().filter(|x| !matches!(x.state, State::Working | State::Waiting)).count();
+                let open = self.open_finished.contains(sid);
+                let branch = if self.last_child.contains(key) && !open { "└─" } else { "├─" };
+                let word = if n == 1 { "subagent" } else { "subagents" };
+                vec![Line::from(vec![
+                    Span::styled(format!("   {branch} "), Style::default().fg(DIM)),
+                    Span::styled(if open { "▾ " } else { "▸ " }, Style::default().fg(ACCENT)),
+                    Span::styled(format!("{n} finished {word}"), Style::default().fg(DIM).italic()),
+                ])]
+            }
+            Key::Older => {
+                let n = self.older_count();
+                vec![Line::from(vec![
+                    Span::styled(if self.show_older { " ▾ " } else { " ▸ " }, Style::default().fg(ACCENT)),
+                    Span::styled(format!("{n} inactive sessions"), Style::default().fg(DIM).italic()),
+                ])]
+            }
         }
+    }
+
+    fn older_count(&self) -> usize {
+        self.sessions.iter().filter(|s| self.is_older(s)).count()
+    }
+
+    /// Quiet, or idle for a while, and not running inside kg.
+    fn is_older(&self, s: &Session) -> bool {
+        const IDLE_HIDE: Duration = Duration::from_secs(30 * 60);
+        let idle_long = s.state == State::YourTurn
+            && SystemTime::now().duration_since(s.mtime).unwrap_or_default() > IDLE_HIDE;
+        (matches!(s.state, State::Quiet | State::Done) || idle_long) && self.pane(&s.id).is_none()
     }
 
     fn draw_main(&mut self, f: &mut Frame, area: Rect) {
@@ -789,7 +969,14 @@ impl App {
                     Line::from("  ? / Help   all controls"),
                 ]
             } else {
-                vec![Line::from("  waiting for the first message…").fg(DIM)]
+                if self.sel == Some(Key::Older) {
+                    vec![
+                        Line::from(format!("  {} sessions have been quiet for a while.", self.older_count())).fg(DIM),
+                        Line::from("  Click the row or press Enter to show or hide them.").fg(DIM),
+                    ]
+                } else {
+                    vec![Line::from("  waiting for the first message…").fg(DIM)]
+                }
             };
             f.render_widget(Paragraph::new(msg), inner);
             return;
@@ -841,7 +1028,7 @@ impl App {
         let tokens = |p: &PathBuf| self.transcripts.get(p).map_or(0, |t| t.output_tokens());
         let model = |p: &PathBuf| self.transcripts.get(p).and_then(|t| t.model.clone());
         match &self.sel {
-            Some(Key::Session(id)) => {
+            Some(Key::Session(id)) | Some(Key::Finished(id)) => {
                 let Some(s) = self.session(id) else { return Default::default() };
                 let m = model(&s.path).map(|m| format!("{m} · ")).unwrap_or_default();
                 (s.title.clone(), format!(" {m}{} output tokens · {} ", fmt_k(tokens(&s.path)), &s.id[..8]))
@@ -856,6 +1043,7 @@ impl App {
                     format!(" {m}{} output tokens · {} ", fmt_k(tokens(&sub.path)), sub.id),
                 )
             }
+            Some(Key::Older) => ("Inactive sessions".into(), String::new()),
             None => Default::default(),
         }
     }
