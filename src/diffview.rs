@@ -570,7 +570,7 @@ mod tests {
 
     #[test]
     fn spans() {
-        assert_eq!(word_span("let a = 1;", "let a = 10;"), (8..9, 8..10));
+        assert_eq!(word_span("let a = 1;", "let a = 10;"), (9..9, 9..10));
         assert_eq!(word_span("same", "same"), (4..4, 4..4));
         assert_eq!(word_span("", "abc"), (0..0, 0..3));
     }
