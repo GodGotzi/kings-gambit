@@ -6,8 +6,10 @@ use crate::diffview::DiffView;
 use crate::discovery::{Scanner, Session, State, ago, short_path};
 use crate::forks::{self, Fork};
 use crate::hooks::{self, EventLog, HookState};
+use crate::ipc::{self, Reply, Request};
 use crate::notify;
 use crate::pane::{Launch, Pane};
+use crate::shelllog::{self, LogWriter, Meta};
 use crate::statusline::{self, Plan};
 use crate::transcript::{Item, Transcript};
 use crate::tree::{self, TreeEvent, TreeHits, TreeState};
@@ -24,7 +26,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
@@ -47,6 +49,8 @@ enum Key {
     Finished(String),
     /// Collapsible row holding sessions that have gone quiet.
     Older,
+    /// A terminal pane (interactive shell or `kg run` command), by name.
+    Shell(String),
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -79,6 +83,14 @@ enum Action {
     ShowTerminal,
     ShowLog,
     Live,
+    /// Open the user's shell in a new terminal pane.
+    NewShell,
+    /// Share / stop sharing the selected terminal's output with Claude.
+    ToggleShare,
+    /// Send the typed password / run the command of the request on top.
+    ReqAccept,
+    /// Cancel the password prompt / deny the command.
+    ReqDeny,
 }
 
 /// A file diff opened from the tree (shown as a tab in the main area).
@@ -172,6 +184,15 @@ struct App {
     diff: Option<OpenDiff>,
     diff_active: bool,
     diff_loaded: Instant,
+    /// Terminal panes (interactive shells and `kg run` commands), oldest first.
+    shells: Vec<Shell>,
+    /// Password prompts and run approvals from `kg askpass` / `kg run`, oldest first.
+    requests: Requests,
+    /// The socket `kg askpass` / `kg run` talk to (removed when dropped).
+    #[cfg(unix)]
+    ipc_server: Option<ipc::Server>,
+    #[cfg(unix)]
+    ipc_rx: Option<std::sync::mpsc::Receiver<ipc::Incoming>>,
 }
 
 /// A hook state older than this, with no other sign of life, is not trusted.
@@ -191,6 +212,304 @@ struct RenderCache {
     notes: Vec<usize>,
 }
 
+// ---------- terminals and requests: types and pure helpers ----------
+
+/// Keys and clicks within this time after a request popup appeared are ignored, so
+/// typing into a terminal can't approve a command or fill in the password by accident.
+const REQUEST_GRACE: Duration = Duration::from_millis(500);
+/// How long an ended terminal may wait for its last output before its exit is reported.
+const EXIT_GRACE: Duration = Duration::from_secs(1);
+/// Longest password accepted, in bytes. The buffer is allocated once at this size and
+/// never grows, so no copy of a partial password is left behind by a reallocation.
+const MAX_SECRET: usize = 512;
+
+/// A terminal pane: the user's shell (`s`) or a command approved via `kg run`.
+struct Shell {
+    /// Unique, file-name safe: `shell-N` / `run-N` (also the log's name).
+    name: String,
+    /// The shell program, or the shell-quoted command.
+    title: String,
+    /// The `kg run` command; empty for an interactive shell.
+    argv: Vec<String>,
+    cwd: PathBuf,
+    started: SystemTime,
+    /// The Claude session that asked for it (`kg run`).
+    session: Option<String>,
+    /// Output goes to `shelllog` for `kg shell tail`.
+    shared: bool,
+    pane: Pane,
+    /// The `kg run` client waiting for the exit code.
+    peer: Option<Box<dyn Peer>>,
+    exit_seen: Option<Instant>,
+    exit_handled: bool,
+}
+
+impl Shell {
+    fn meta(&self) -> Meta {
+        Meta {
+            name: self.name.clone(),
+            title: self.title.clone(),
+            argv: self.argv.clone(),
+            cwd: self.cwd.to_string_lossy().to_string(),
+            started: self.started,
+            exit: self.pane.exit_code,
+            session: self.session.clone(),
+        }
+    }
+
+    /// The process has ended: tell a waiting `kg run` and record the exit code.
+    fn finish(&mut self) -> i32 {
+        self.exit_handled = true;
+        let code = self.pane.exit_code.unwrap_or(-1);
+        if let Some(mut p) = self.peer.take() {
+            p.send(&Reply::Exit { code });
+        }
+        if self.shared {
+            let _ = shelllog::write_meta(&self.meta());
+        }
+        code
+    }
+
+    /// End the process (if still running) and report how it ended.
+    fn end(&mut self) {
+        if self.exit_handled {
+            return;
+        }
+        if self.pane.exited.is_none() {
+            self.pane.kill();
+            for _ in 0..10 {
+                self.pane.poll_exit();
+                if self.pane.exited.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        self.finish();
+    }
+}
+
+/// The TUI's end of a helper's connection: an `ipc::Conn` on unix, a fake in tests.
+trait Peer: Send {
+    /// Send a reply; false if the client is gone.
+    fn send(&mut self, r: &Reply) -> bool;
+    /// True once the client hung up.
+    fn hung_up(&self) -> bool;
+}
+
+#[cfg(unix)]
+impl Peer for ipc::Conn {
+    fn send(&mut self, r: &Reply) -> bool {
+        self.reply(r).is_ok()
+    }
+    fn hung_up(&self) -> bool {
+        self.is_closed()
+    }
+}
+
+/// Stands in for a peer that was moved elsewhere.
+struct Gone;
+
+impl Peer for Gone {
+    fn send(&mut self, _: &Reply) -> bool {
+        false
+    }
+    fn hung_up(&self) -> bool {
+        true
+    }
+}
+
+/// A request waiting for the user.
+struct Pending {
+    req: Request,
+    peer: Box<dyn Peer>,
+    /// The password being typed (askpass only). Never drawn, logged or copied;
+    /// removed characters are zeroed and the rest is wiped when dropped.
+    secret: String,
+    /// When the popup first showed it.
+    shown: Option<Instant>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        ipc::wipe(&mut self.secret);
+    }
+}
+
+impl Pending {
+    fn push_secret(&mut self, c: char) {
+        if !c.is_control() && self.secret.len() + c.len_utf8() <= self.secret.capacity() {
+            self.secret.push(c);
+        }
+    }
+
+    fn pop_secret(&mut self) {
+        let Some((i, _)) = self.secret.char_indices().next_back() else {
+            return;
+        };
+        self.truncate_secret(i);
+    }
+
+    fn clear_secret(&mut self) {
+        self.truncate_secret(0);
+    }
+
+    /// Shorten in place, zeroing the removed bytes (plain truncate would leave them).
+    fn truncate_secret(&mut self, len: usize) {
+        let mut v = std::mem::take(&mut self.secret).into_bytes();
+        v[len..].fill(0);
+        std::hint::black_box(&v);
+        v.truncate(len);
+        // Still valid UTF-8: `len` is a char boundary. Same allocation, same capacity.
+        self.secret = String::from_utf8(v).unwrap_or_default();
+    }
+}
+
+/// The queue of password prompts and run approvals, shown one at a time (oldest first).
+#[derive(Default)]
+struct Requests {
+    queue: VecDeque<Pending>,
+}
+
+impl Requests {
+    fn push(&mut self, req: Request, peer: Box<dyn Peer>) {
+        let secret = if matches!(req, Request::Askpass { .. }) {
+            String::with_capacity(MAX_SECRET)
+        } else {
+            String::new()
+        };
+        self.queue.push_back(Pending {
+            req,
+            peer,
+            secret,
+            shown: None,
+        });
+    }
+
+    /// Drop requests whose client hung up (wiping any typed password); how many.
+    fn prune(&mut self) -> usize {
+        let before = self.queue.len();
+        self.queue.retain(|p| !p.peer.hung_up());
+        before - self.queue.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    fn front(&self) -> Option<&Pending> {
+        self.queue.front()
+    }
+
+    fn front_mut(&mut self) -> Option<&mut Pending> {
+        self.queue.front_mut()
+    }
+
+    /// Reply to the request on top and remove it.
+    fn answer(&mut self, reply: &Reply) -> bool {
+        self.queue
+            .pop_front()
+            .is_some_and(|mut p| p.peer.send(reply))
+    }
+
+    /// Send the typed password of the askpass on top, then wipe every copy.
+    fn send_secret(&mut self) -> bool {
+        let Some(mut p) = self.queue.pop_front() else {
+            return false;
+        };
+        let mut reply = Reply::Secret(std::mem::take(&mut p.secret));
+        let ok = p.peer.send(&reply);
+        if let Reply::Secret(s) = &mut reply {
+            ipc::wipe(s);
+        }
+        ok
+    }
+
+    /// Remove the request on top, keeping its connection (for `kg run`).
+    fn take_front(&mut self) -> Option<(Request, Box<dyn Peer>)> {
+        let mut p = self.queue.pop_front()?;
+        let peer = std::mem::replace(&mut p.peer, Box::new(Gone));
+        Some((p.req.clone(), peer))
+    }
+}
+
+/// `prefix-N` with the smallest N ≥ 1 that is not `taken`, file-name safe.
+fn alloc_name(prefix: &str, taken: impl Fn(&str) -> bool) -> String {
+    (1u32..)
+        .map(|n| shelllog::sanitize(&format!("{prefix}-{n}")))
+        .find(|n| !taken(n))
+        .unwrap_or_else(|| shelllog::sanitize(prefix))
+}
+
+/// One argument as a POSIX shell would need it: bare when safe, else '…' quoted;
+/// control characters become visible `$'\n'` escapes so nothing can hide in them.
+fn quote_arg(a: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "-_./=:,+@%^".contains(c);
+    if !a.is_empty() && a.chars().all(safe) {
+        return a.to_string();
+    }
+    if !a.chars().any(char::is_control) {
+        return format!("'{}'", a.replace('\'', r"'\''"));
+    }
+    let mut out = String::from("$'");
+    for c in a.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\x1b' => out.push_str("\\e"),
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// A command line for display, quoted so it reads exactly as it will run.
+fn quote_command(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| quote_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// List rows of the terminals `(name, title, cwd)`, filtered by a lowercase query.
+fn shell_rows(shells: &[(String, String, String)], q: &str) -> Vec<Key> {
+    shells
+        .iter()
+        .filter(|(n, t, c)| q.is_empty() || [n, t, c].iter().any(|x| x.to_lowercase().contains(q)))
+        .map(|(n, _, _)| Key::Shell(n.clone()))
+        .collect()
+}
+
+/// Section titles drawn above rows `(row index, title)`: only when terminals are
+/// listed, "Terminals" above them and "Sessions" above the first other row.
+fn sections(rows: &[Key]) -> Vec<(usize, &'static str)> {
+    let is_shell = |k: &Key| matches!(k, Key::Shell(_));
+    let Some(first) = rows.iter().position(is_shell) else {
+        return Vec::new();
+    };
+    let mut v = vec![(first, "Terminals")];
+    if let Some(i) = rows.iter().position(|k| !is_shell(k)) {
+        v.push((i, "Sessions"));
+    }
+    v
+}
+
+#[cfg(unix)]
+fn unix_ms(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub fn run(window: Duration, dir: PathBuf, claude_args: Vec<String>) -> Result<()> {
     let mut terminal = ratatui::init();
     let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
@@ -201,7 +520,10 @@ pub fn run(window: Duration, dir: PathBuf, claude_args: Vec<String>) -> Result<(
     if let Ok(state) = std::env::var("KG_HANDOVER") {
         app.adopt_handover(&state);
     }
+    app.start_ipc();
+    shelllog::prune_in(&shelllog::dir(), SystemTime::now());
     let result = app.run(&mut terminal);
+    app.end_shells();
     teardown_terminal(enhanced);
     drop(app); // ends sessions started inside kg
     result
@@ -305,6 +627,12 @@ impl App {
             diff: None,
             diff_active: false,
             diff_loaded: Instant::now(),
+            shells: Vec::new(),
+            requests: Requests::default(),
+            #[cfg(unix)]
+            ipc_server: None,
+            #[cfg(unix)]
+            ipc_rx: None,
         };
         app.poll_events();
         app.rescan();
@@ -352,6 +680,8 @@ impl App {
             for p in &mut self.panes {
                 p.poll_exit();
             }
+            self.poll_requests();
+            self.poll_shells();
             if self.mode == Mode::Terminal && self.live_pane().is_none() {
                 self.mode = Mode::Browse;
             }
@@ -386,12 +716,29 @@ impl App {
             return anyhow::anyhow!("cannot find the kg binary");
         };
         let hand: Vec<_> = self.panes.iter().filter_map(|p| p.handover()).collect();
+        // Running terminals go along too; pending ipc requests are lost (their
+        // sockets are close-on-exec, so the clients see the connection end).
+        let shell_hand: Vec<_> = self
+            .shells
+            .iter()
+            .filter_map(|s| s.pane.handover().map(|h| (s, h)))
+            .collect();
+        let sel_shell = match &self.sel {
+            Some(Key::Shell(n)) => Some(n.clone()),
+            _ => None,
+        };
         let state = serde_json::json!({
             "panes": hand.iter().map(|h| serde_json::json!({
                 "session_id": h.session_id, "cwd": h.cwd, "fd": h.fd, "pid": h.pid,
                 "rows": h.rows, "cols": h.cols,
             })).collect::<Vec<_>>(),
+            "shells": shell_hand.iter().map(|(s, h)| serde_json::json!({
+                "name": s.name, "title": s.title, "argv": s.argv, "session": s.session,
+                "shared": s.shared, "started_ms": unix_ms(s.started),
+                "cwd": h.cwd, "fd": h.fd, "pid": h.pid, "rows": h.rows, "cols": h.cols,
+            })).collect::<Vec<_>>(),
             "sel": self.sel_session_id(),
+            "sel_shell": sel_shell,
             "order": self.order,
         });
         teardown_terminal(self.enhanced);
@@ -399,8 +746,12 @@ impl App {
             .args(std::env::args_os().skip(1))
             .env("KG_HANDOVER", state.to_string())
             .exec();
-        for h in &hand {
-            unsafe { libc::close(h.fd) };
+        for fd in hand
+            .iter()
+            .map(|h| h.fd)
+            .chain(shell_hand.iter().map(|(_, h)| h.fd))
+        {
+            unsafe { libc::close(fd) };
         }
         err.into()
     }
@@ -433,6 +784,54 @@ impl App {
                 kept += 1;
             }
         }
+        let mut terms = 0;
+        for s in v["shells"].as_array().into_iter().flatten() {
+            let name = s["name"].as_str().unwrap_or_default().to_string();
+            let h = crate::pane::Handover {
+                session_id: name.clone(),
+                cwd: PathBuf::from(s["cwd"].as_str().unwrap_or_default()),
+                fd: s["fd"].as_i64().unwrap_or(-1) as i32,
+                pid: s["pid"].as_i64().unwrap_or(-1) as i32,
+                rows: s["rows"].as_u64().unwrap_or(40) as u16,
+                cols: s["cols"].as_u64().unwrap_or(120) as u16,
+            };
+            if h.fd < 0 || h.pid <= 0 || name.is_empty() {
+                continue;
+            }
+            let cwd = h.cwd.clone();
+            let Ok(pane) = Pane::adopt(h) else {
+                continue;
+            };
+            let mut shared = s["shared"].as_bool().unwrap_or(false);
+            if shared {
+                // Keep appending to the same log.
+                shared = LogWriter::create(&name)
+                    .and_then(|w| pane.start_capture(w, false))
+                    .is_ok();
+            }
+            let str_list = |x: &serde_json::Value| -> Vec<String> {
+                x.as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| a.as_str().map(str::to_string))
+                    .collect()
+            };
+            self.shells.push(Shell {
+                title: s["title"].as_str().unwrap_or(&name).to_string(),
+                argv: str_list(&s["argv"]),
+                cwd,
+                started: SystemTime::UNIX_EPOCH
+                    + Duration::from_millis(s["started_ms"].as_u64().unwrap_or(0)),
+                session: s["session"].as_str().map(str::to_string),
+                shared,
+                pane,
+                peer: None,
+                exit_seen: None,
+                exit_handled: false,
+                name,
+            });
+            terms += 1;
+        }
         if let Some(order) = v["order"].as_array() {
             self.order = order
                 .iter()
@@ -445,8 +844,18 @@ impl App {
         {
             self.select(Key::Session(id.to_string()));
         }
+        if let Some(n) = v["sel_shell"].as_str()
+            && self.shell(n).is_some()
+        {
+            self.select(Key::Shell(n.to_string()));
+        }
+        let terms = if terms > 0 {
+            format!(", {terms} terminal(s)")
+        } else {
+            String::new()
+        };
         self.flash(format!(
-            "updated to kg {} · {kept} session(s) kept running",
+            "updated to kg {} · {kept} session(s){terms} kept running",
             env!("CARGO_PKG_VERSION")
         ));
     }
@@ -543,7 +952,7 @@ impl App {
         if !self.search.is_empty() {
             return self.rebuild_search_rows();
         }
-        let mut rows = Vec::new();
+        let mut rows = shell_rows(&self.shell_labels(), "");
         let mut last = HashSet::new();
         let is_older = |s: &Session| self.is_older(s);
         // A fork is drawn under its parent (when the parent is listed).
@@ -645,7 +1054,7 @@ impl App {
     fn rebuild_search_rows(&mut self) {
         let q = self.search.to_lowercase();
         let hit = |t: &str| t.to_lowercase().contains(&q);
-        let mut rows = Vec::new();
+        let mut rows = shell_rows(&self.shell_labels(), &q);
         let mut last = HashSet::new();
         for s in &self.sessions {
             let task = self.fork_of(&s.id).map(|f| f.task.as_str()).unwrap_or("");
@@ -728,26 +1137,61 @@ impl App {
         }
     }
 
-    /// The selected session's terminal, if it runs inside kg and is alive.
-    fn live_pane(&self) -> Option<&Pane> {
+    fn shell(&self, name: &str) -> Option<&Shell> {
+        self.shells.iter().find(|s| s.name == name)
+    }
+
+    /// (name, title, cwd) of every terminal pane, for building list rows.
+    fn shell_labels(&self) -> Vec<(String, String, String)> {
+        self.shells
+            .iter()
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    s.title.clone(),
+                    s.cwd.to_string_lossy().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// The selected row's terminal (a kg session or a shell), alive or exited.
+    fn sel_pane(&self) -> Option<&Pane> {
         match &self.sel {
-            Some(Key::Session(s)) => self.pane(s).filter(|p| p.exited.is_none()),
+            Some(Key::Session(s)) => self.pane(s),
+            Some(Key::Shell(n)) => self.shell(n).map(|s| &s.pane),
             _ => None,
         }
     }
 
+    fn sel_pane_mut(&mut self) -> Option<&mut Pane> {
+        match self.sel.clone() {
+            Some(Key::Session(id)) => self.panes.iter_mut().find(|p| p.session_id == id),
+            Some(Key::Shell(n)) => self
+                .shells
+                .iter_mut()
+                .find(|s| s.name == n)
+                .map(|s| &mut s.pane),
+            _ => None,
+        }
+    }
+
+    /// The selected terminal, if it runs inside kg and is alive.
+    fn live_pane(&self) -> Option<&Pane> {
+        self.sel_pane().filter(|p| p.exited.is_none())
+    }
+
     fn live_pane_mut(&mut self) -> Option<&mut Pane> {
-        let Some(Key::Session(id)) = self.sel.clone() else {
-            return None;
-        };
-        self.panes
-            .iter_mut()
-            .find(|p| p.session_id == id && p.exited.is_none())
+        self.sel_pane_mut().filter(|p| p.exited.is_none())
     }
 
     fn showing_terminal(&self) -> bool {
         !self.diff_active
-            && matches!(&self.sel, Some(Key::Session(s)) if self.pane(s).is_some() && !self.show_log.contains(s))
+            && match &self.sel {
+                Some(Key::Session(s)) => self.pane(s).is_some() && !self.show_log.contains(s),
+                Some(Key::Shell(n)) => self.shell(n).is_some(),
+                _ => false,
+            }
     }
 
     fn transcript_path(&self) -> Option<PathBuf> {
@@ -852,15 +1296,36 @@ impl App {
             }
             Action::Quit => {
                 let live = self.panes.iter().filter(|p| p.exited.is_none()).count();
-                if live == 0
+                let terms = self
+                    .shells
+                    .iter()
+                    .filter(|s| s.pane.exited.is_none())
+                    .count();
+                let what = if terms == 0 {
+                    format!("{live} session(s)")
+                } else {
+                    format!("{live} session(s) and {terms} terminal(s)")
+                };
+                if live + terms == 0
                     || self.confirm(
                         "quit",
-                        &format!("quit again to confirm: ends {live} session(s) running in kg"),
+                        &format!("quit again to confirm: ends {what} running in kg"),
                     )
                 {
                     self.quit = true;
                 }
             }
+            Action::NewShell => {
+                let dir = self.launch_dir.clone();
+                if let Err(e) = self.spawn_shell(None, dir, None, false) {
+                    self.flash(format!("could not start a shell: {e:#}"));
+                } else {
+                    self.flash("shell started (private) · S shares it with Claude · Ctrl+Q back");
+                }
+            }
+            Action::ToggleShare => self.toggle_share(),
+            Action::ReqAccept => self.accept_request(),
+            Action::ReqDeny => self.deny_request(),
             Action::PinTree => {
                 self.tree.pinned = !self.tree.pinned;
                 let msg = if self.tree.pinned {
@@ -895,7 +1360,9 @@ impl App {
             Action::Leave => self.mode = Mode::Browse,
             Action::ShowTerminal | Action::ShowLog => {
                 self.diff_active = false;
-                if let Some(Key::Session(id)) = self.sel.clone() {
+                if matches!(self.sel, Some(Key::Shell(_))) {
+                    self.scroll_top = None;
+                } else if let Some(Key::Session(id)) = self.sel.clone() {
                     if a == Action::ShowLog {
                         self.show_log.insert(id);
                     } else {
@@ -1069,11 +1536,22 @@ impl App {
             Some(Key::Sub(..)) => {
                 self.flash("subagents are read-only: their log is shown on the right")
             }
+            Some(Key::Shell(name)) => {
+                if self.live_pane().is_some() {
+                    self.diff_active = false;
+                    self.mode = Mode::Terminal;
+                } else if self.shell(&name).is_some() {
+                    self.flash("this terminal has exited · x removes it");
+                }
+            }
             _ => {}
         }
     }
 
     fn close(&mut self) {
+        if let Some(Key::Shell(name)) = self.sel.clone() {
+            return self.close_shell(&name);
+        }
         let Some(Key::Session(id)) = self.sel.clone() else {
             self.flash("select a session running in kg to close it");
             return;
@@ -1099,8 +1577,7 @@ impl App {
     /// Positive = down (towards newer output).
     fn scroll_main(&mut self, delta: isize) {
         if self.showing_terminal() {
-            let id = self.sel_session_id().unwrap_or_default();
-            if let Some(p) = self.panes.iter_mut().find(|p| p.session_id == id) {
+            if let Some(p) = self.sel_pane_mut() {
                 p.scroll(-delta);
             }
             return;
@@ -1113,9 +1590,314 @@ impl App {
         self.scroll_top = if top >= max_top { None } else { Some(top) };
     }
 
+    // ---------- terminals and requests (kg askpass / kg run) ----------
+
+    /// Listen for `kg askpass` / `kg run` (unix only). Another kg owning the socket is
+    /// not an error: this one simply runs without it.
+    #[cfg(unix)]
+    fn start_ipc(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        match ipc::Server::start(tx) {
+            Ok(s) => {
+                self.ipc_server = Some(s);
+                self.ipc_rx = Some(rx);
+            }
+            Err(ipc::BindError::InUse) => {
+                self.flash("another kg owns the sudo/run socket: kg askpass and kg run go to it")
+            }
+            Err(ipc::BindError::Io(e)) => self.flash(format!("sudo/run socket unavailable: {e}")),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn start_ipc(&mut self) {}
+
+    #[cfg(unix)]
+    fn incoming(&mut self) -> Vec<(Request, Box<dyn Peer>)> {
+        let Some(rx) = &self.ipc_rx else {
+            return Vec::new();
+        };
+        rx.try_iter()
+            .map(|inc| (inc.request, Box::new(inc.conn) as Box<dyn Peer>))
+            .collect()
+    }
+
+    #[cfg(not(unix))]
+    fn incoming(&mut self) -> Vec<(Request, Box<dyn Peer>)> {
+        Vec::new()
+    }
+
+    /// Take new requests off the socket; drop the ones whose client hung up.
+    fn poll_requests(&mut self) {
+        for (req, peer) in self.incoming() {
+            self.announce(&req);
+            self.requests.push(req, peer);
+        }
+        if self.requests.prune() > 0 {
+            self.flash("a request was withdrawn: the asking command ended");
+        }
+        for s in &mut self.shells {
+            if s.peer.as_ref().is_some_and(|p| p.hung_up()) {
+                s.peer = None;
+            }
+        }
+    }
+
+    /// Desktop notification for a new request (generic text, never a secret).
+    fn announce(&self, req: &Request) {
+        let (summary, session) = match req {
+            Request::Askpass { session, .. } => ("sudo password requested", session),
+            Request::Run { session, .. } => ("Command waiting for approval", session),
+        };
+        let from = self.session_label(session.as_deref());
+        let body = match req {
+            Request::Askpass { .. } => format!("{from}: a command asks for your password in kg"),
+            Request::Run { .. } => format!("{from}: approve or deny the command in kg"),
+        };
+        let s = session.as_deref().and_then(|id| self.session(id));
+        let cwd = s
+            .map(|s| s.cwd.clone())
+            .unwrap_or_else(|| self.launch_dir.to_string_lossy().to_string());
+        let id = s.map(|s| s.id.as_str()).unwrap_or("");
+        notify::tui_request(summary, &body, Some(&cwd), id);
+    }
+
+    /// Who is asking: the session's title, its short id, or a note that it is unknown.
+    fn session_label(&self, id: Option<&str>) -> String {
+        match id {
+            None => "unknown session".into(),
+            Some(id) => match self.session(id) {
+                Some(s) if !s.title.is_empty() => s.title.clone(),
+                _ => format!("session {}", id.chars().take(8).collect::<String>()),
+            },
+        }
+    }
+
+    fn accept_request(&mut self) {
+        let Some(p) = self.requests.front() else {
+            return;
+        };
+        // Keys (or a click) that arrived before the popup could be seen don't count.
+        if p.shown.is_none_or(|t| t.elapsed() < REQUEST_GRACE) {
+            return;
+        }
+        if matches!(p.req, Request::Askpass { .. }) {
+            if self.requests.send_secret() {
+                self.flash("password sent");
+            } else {
+                self.flash("the asking command is gone; nothing was sent");
+            }
+        } else {
+            self.approve_run();
+        }
+    }
+
+    fn deny_request(&mut self) {
+        let Some(p) = self.requests.front() else {
+            return;
+        };
+        let (reason, msg) = if matches!(p.req, Request::Askpass { .. }) {
+            ("cancelled", "password prompt cancelled")
+        } else {
+            ("denied by the user", "command denied")
+        };
+        self.requests.answer(&Reply::Denied(reason.into()));
+        self.flash(msg);
+    }
+
+    /// Run the approved command in a new shared terminal and tell the client.
+    fn approve_run(&mut self) {
+        let Some((req, mut peer)) = self.requests.take_front() else {
+            return;
+        };
+        let Request::Run { argv, cwd, session } = req else {
+            return;
+        };
+        if !cwd.is_dir() {
+            let msg = format!("no such directory: {}", cwd.display());
+            peer.send(&Reply::Denied(msg.clone()));
+            self.flash(msg);
+            return;
+        }
+        match self.spawn_shell(Some(argv), cwd, session, true) {
+            Ok(name) => {
+                peer.send(&Reply::Started {
+                    shell: name.clone(),
+                });
+                if let Some(s) = self.shells.iter_mut().find(|s| s.name == name) {
+                    s.peer = Some(peer);
+                }
+                self.flash(format!(
+                    "running in {name} · shared: kg shell tail {name} · Ctrl+Q back"
+                ));
+            }
+            Err(e) => {
+                let msg = format!("could not start the command: {e:#}");
+                peer.send(&Reply::Denied(msg.clone()));
+                self.flash(msg.lines().next().unwrap_or_default().to_string());
+            }
+        }
+    }
+
+    /// Start a terminal pane: `argv` (a `kg run` command) or the user's shell, in `cwd`.
+    /// Selects it and switches to typing. Returns its name.
+    fn spawn_shell(
+        &mut self,
+        argv: Option<Vec<String>>,
+        cwd: PathBuf,
+        session: Option<String>,
+        shared: bool,
+    ) -> Result<String> {
+        let prefix = if argv.is_some() { "run" } else { "shell" };
+        let name = alloc_name(prefix, |n| {
+            self.shells.iter().any(|s| s.name == n) || shelllog::exists(n)
+        });
+        let log = if shared {
+            Some(LogWriter::create(&name)?)
+        } else {
+            None
+        };
+        let (title, launch) = match &argv {
+            Some(a) => (
+                quote_command(a),
+                Launch::Command {
+                    name: name.clone(),
+                    argv: a.clone(),
+                    log,
+                },
+            ),
+            None => {
+                let sh = crate::pane::default_shell();
+                let base = sh.rsplit(['/', '\\']).next().unwrap_or(&sh).to_string();
+                (
+                    base,
+                    Launch::Shell {
+                        name: name.clone(),
+                        log,
+                    },
+                )
+            }
+        };
+        let (rows, cols) = self.term_size;
+        let pane = match Pane::spawn(cwd.clone(), launch, &[], rows, cols) {
+            Ok(p) => p,
+            Err(e) => {
+                if shared {
+                    shelllog::remove(&name);
+                }
+                return Err(e);
+            }
+        };
+        let shell = Shell {
+            name: name.clone(),
+            title,
+            argv: argv.unwrap_or_default(),
+            cwd,
+            started: SystemTime::now(),
+            session,
+            shared,
+            pane,
+            peer: None,
+            exit_seen: None,
+            exit_handled: false,
+        };
+        if shared {
+            let _ = shelllog::write_meta(&shell.meta());
+        }
+        self.shells.push(shell);
+        self.rebuild_rows();
+        self.select(Key::Shell(name.clone()));
+        self.diff_active = false;
+        self.mode = Mode::Terminal;
+        Ok(name)
+    }
+
+    /// Notice terminals that ended: tell a waiting `kg run` the exit code and record
+    /// it in the shared log's metadata.
+    fn poll_shells(&mut self) {
+        let mut ended = Vec::new();
+        for s in &mut self.shells {
+            s.pane.poll_exit();
+            if s.exit_handled || s.pane.exited.is_none() {
+                continue;
+            }
+            let seen = *s.exit_seen.get_or_insert_with(Instant::now);
+            // Report once the last output is on screen and in the log, or after a
+            // grace period (a background job may keep the terminal open).
+            if !s.pane.signals.eof.load(Ordering::Relaxed) && seen.elapsed() < EXIT_GRACE {
+                continue;
+            }
+            let code = s.finish();
+            ended.push(format!("{} exited ({code})", s.name));
+        }
+        if !ended.is_empty() {
+            self.flash(ended.join(" · "));
+        }
+    }
+
+    /// `S`: share the selected terminal's output with Claude, or stop sharing it.
+    fn toggle_share(&mut self) {
+        let Some(Key::Shell(name)) = self.sel.clone() else {
+            self.flash("select a terminal to share it (s opens a shell)");
+            return;
+        };
+        let Some(s) = self.shells.iter_mut().find(|s| s.name == name) else {
+            return;
+        };
+        if s.shared {
+            s.pane.stop_capture();
+            s.shared = false;
+            shelllog::remove(&name);
+            self.flash(format!(
+                "{name} is private again: Claude can no longer read it, its log was deleted"
+            ));
+            return;
+        }
+        match LogWriter::create(&name).and_then(|w| s.pane.start_capture(w, true)) {
+            Ok(()) => {
+                s.shared = true;
+                let _ = shelllog::write_meta(&s.meta());
+                self.flash(format!(
+                    "Claude can now read this terminal: kg shell tail {name}"
+                ));
+            }
+            Err(e) => {
+                shelllog::remove(&name);
+                self.flash(format!("could not share {name}: {e}"));
+            }
+        }
+    }
+
+    fn close_shell(&mut self, name: &str) {
+        let Some(s) = self.shell(name) else {
+            return;
+        };
+        if s.pane.exited.is_none() && !self.confirm("close", "close again to end this terminal") {
+            return;
+        }
+        if let Some(i) = self.shells.iter().position(|s| s.name == name) {
+            let mut s = self.shells.remove(i);
+            s.end();
+        }
+        self.mode = Mode::Browse;
+        self.flash(format!("{name} closed"));
+        self.rebuild_rows();
+    }
+
+    /// On quit: end the terminals and record how they ended.
+    fn end_shells(&mut self) {
+        for s in &mut self.shells {
+            s.end();
+        }
+    }
+
     // ---------- input ----------
 
     fn handle(&mut self, ev: Event) {
+        // A password prompt or run approval takes every key, in any mode.
+        if !self.requests.is_empty() {
+            return self.handle_request_event(ev);
+        }
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release && self.show_usage => {
                 let _ = k;
@@ -1142,6 +1924,67 @@ impl App {
                     && let Some(p) = self.live_pane_mut()
                 {
                     p.paste(&text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_request_event(&mut self, ev: Event) {
+        let askpass = self
+            .requests
+            .front()
+            .is_some_and(|p| matches!(p.req, Request::Askpass { .. }));
+        match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+                let fresh = self
+                    .requests
+                    .front()
+                    .is_none_or(|p| p.shown.is_none_or(|t| t.elapsed() < REQUEST_GRACE));
+                match k.code {
+                    KeyCode::Esc => self.act(Action::ReqDeny),
+                    KeyCode::Char('c') if ctrl => self.act(Action::ReqDeny),
+                    // Typed before the popup was on screen (e.g. into a terminal).
+                    _ if fresh => {}
+                    KeyCode::Enter => self.act(Action::ReqAccept),
+                    _ if !askpass => {}
+                    KeyCode::Backspace => {
+                        if let Some(p) = self.requests.front_mut() {
+                            p.pop_secret();
+                        }
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        if let Some(p) = self.requests.front_mut() {
+                            p.clear_secret();
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        if let Some(p) = self.requests.front_mut() {
+                            p.push_secret(c);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::Paste(mut text) => {
+                if askpass && let Some(p) = self.requests.front_mut() {
+                    for c in text.chars().take_while(|c| *c != '\n' && *c != '\r') {
+                        p.push_secret(c);
+                    }
+                }
+                ipc::wipe(&mut text);
+            }
+            Event::Mouse(m) if m.kind == MouseEventKind::Down(MouseButton::Left) => {
+                let pos = Position::new(m.column, m.row);
+                if let Some(a @ (Action::ReqAccept | Action::ReqDeny)) = self
+                    .hits
+                    .buttons
+                    .iter()
+                    .find(|(r, _)| r.contains(pos))
+                    .map(|b| b.1)
+                {
+                    self.act(a);
                 }
             }
             _ => {}
@@ -1312,6 +2155,11 @@ impl App {
             KeyCode::Char('b') => self.act(Action::SendBack),
             KeyCode::Char('x') => self.act(Action::Close),
             KeyCode::Char('e') => self.act(Action::Expand),
+            KeyCode::Char('s') if !ctrl => self.act(Action::NewShell),
+            KeyCode::Char('S') if !ctrl => self.act(Action::ToggleShare),
+            KeyCode::Tab if matches!(self.sel, Some(Key::Shell(_))) => {
+                self.act(Action::ShowTerminal)
+            }
             KeyCode::Tab => {
                 if let Some(Key::Session(id)) = &self.sel
                     && self.pane(id).is_some()
@@ -1469,8 +2317,15 @@ impl App {
     fn list_len(&self) -> usize {
         self.rows
             .iter()
-            .map(|k| if matches!(k, Key::Session(_)) { 2 } else { 1 })
-            .sum()
+            .map(|k| {
+                if matches!(k, Key::Session(_) | Key::Shell(_)) {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum::<usize>()
+            + sections(&self.rows).len()
     }
 
     // ---------- drawing ----------
@@ -1526,11 +2381,20 @@ impl App {
         if self.show_usage {
             self.draw_usage(f, body);
         }
+        if !self.requests.is_empty() {
+            self.draw_request(f, body);
+        }
     }
 
     fn draw_tree(&mut self, f: &mut Frame, area: Rect) {
+        let shell_cwd = match &self.sel {
+            Some(Key::Shell(n)) => self.shell(n).map(|s| s.cwd.clone()),
+            _ => None,
+        };
         let root = if self.tree.pinned {
             self.launch_dir.clone()
+        } else if let Some(cwd) = shell_cwd {
+            cwd
         } else {
             self.sel_session_id()
                 .and_then(|id| self.session(&id).map(|s| PathBuf::from(&s.cwd)))
@@ -1619,6 +2483,139 @@ impl App {
         );
     }
 
+    /// The modal for the request on top: a masked sudo password field, or the approval
+    /// of a `kg run` command. The password itself is never drawn, only one • per char.
+    fn draw_request(&mut self, f: &mut Frame, area: Rect) {
+        let more = self.requests.len().saturating_sub(1);
+        let Some(p) = self.requests.front_mut() else {
+            return;
+        };
+        p.shown.get_or_insert_with(Instant::now);
+        let typed = p.secret.chars().count();
+        let req = p.req.clone();
+        let w = 76.min(area.width);
+        let tw = w.saturating_sub(4) as usize; // text width inside border + margin
+        let label = |k: &str, v: String| -> Vec<Line<'static>> {
+            let mut out = Vec::new();
+            for (i, l) in wrap(&sanitize(&v), tw.saturating_sub(10).max(8))
+                .into_iter()
+                .enumerate()
+            {
+                let k = if i == 0 { k } else { "" };
+                out.push(Line::from(vec![
+                    Span::styled(format!("{k:<10}"), Style::default().fg(DIM)),
+                    Span::raw(l),
+                ]));
+            }
+            out
+        };
+        let (title, mut lines, accept) = match &req {
+            Request::Askpass {
+                prompt,
+                command,
+                session,
+            } => {
+                let mut l = vec![Line::from(sanitize(prompt).trim().to_string()).bold()];
+                l.push(Line::from(""));
+                l.extend(label(
+                    "command",
+                    command.clone().unwrap_or_else(|| "unknown".into()),
+                ));
+                l.extend(label("session", self.session_label(session.as_deref())));
+                (" sudo password ", l, " Send ")
+            }
+            Request::Run { argv, cwd, session } => {
+                let mut l =
+                    vec![Line::from("Claude asks to run this command in a new terminal:").bold()];
+                l.push(Line::from(""));
+                let cmd = wrap(&quote_command(argv), tw.saturating_sub(2).max(8));
+                let max_cmd = (area.height as usize).saturating_sub(14).max(3);
+                let cut = cmd.len().saturating_sub(max_cmd);
+                for (i, c) in cmd.into_iter().take(max_cmd).enumerate() {
+                    let lead = if i == 0 { "$ " } else { "  " };
+                    l.push(Line::from(vec![
+                        Span::styled(lead, Style::default().fg(GOLD).bold()),
+                        Span::styled(c, Style::default().fg(GOLD).bold()),
+                    ]));
+                }
+                if cut > 0 {
+                    l.push(Line::from(format!("  … +{cut} more lines")).fg(DIM));
+                }
+                l.push(Line::from(""));
+                l.extend(label("in", cwd.to_string_lossy().to_string()));
+                l.extend(label("session", self.session_label(session.as_deref())));
+                l.push(Line::from(""));
+                l.push(
+                    Line::from("Its output is shared: Claude can read it with kg shell tail.")
+                        .fg(DIM),
+                );
+                (" Run command? ", l, " Run ")
+            }
+        };
+        let askpass = matches!(req, Request::Askpass { .. });
+        if askpass {
+            lines.push(Line::from(""));
+        }
+        let field_y = lines.len() as u16; // password field row (askpass only)
+        let extra = if askpass { 3 } else { 2 }; // field, gap, buttons
+        let h = (lines.len() as u16 + extra + 2).min(area.height);
+        let r = Rect::new(
+            area.x + (area.width - w) / 2,
+            area.y + (area.height - h) / 2,
+            w,
+            h,
+        );
+        let mut block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(ACCENT))
+            .title(title.bold());
+        if more > 0 {
+            block = block.title_bottom(Line::from(format!(" +{more} more waiting ")).fg(GOLD));
+        }
+        let inner = block.inner(r);
+        f.render_widget(Clear, r);
+        f.render_widget(block, r);
+        let body = Rect::new(
+            inner.x + 1,
+            inner.y,
+            inner.width.saturating_sub(2),
+            inner.height,
+        );
+        f.render_widget(Paragraph::new(lines), body);
+        if askpass && field_y < inner.height {
+            let fw = body.width as usize;
+            let dots: String = "•".repeat(typed.min(fw.saturating_sub(3)));
+            let shown = if typed == 0 {
+                Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(
+                        format!("{:<w$}", "type the password", w = fw.saturating_sub(1)),
+                        Style::default().fg(DIM),
+                    ),
+                ])
+            } else {
+                Line::from(format!(" {dots:<w$}", w = fw.saturating_sub(1)))
+            };
+            let field = Rect::new(body.x, inner.y + field_y, body.width, 1);
+            f.render_widget(shown.style(Style::default().bg(BTN_BG)), field);
+            f.set_cursor_position((field.x + 1 + dots.width() as u16, field.y));
+        }
+        let by = inner.y + inner.height.saturating_sub(1);
+        let mut x = body.x;
+        x = self.button(f, x, by, accept, Action::ReqAccept, true) + 1;
+        let deny = if askpass { " Cancel " } else { " Deny " };
+        x = self.button(f, x, by, deny, Action::ReqDeny, false) + 2;
+        let hint = if askpass {
+            "Enter send · Esc cancel"
+        } else {
+            "Enter run · Esc deny"
+        };
+        f.render_widget(
+            Line::from(hint).fg(DIM),
+            Rect::new(x, by, inner.right().saturating_sub(x), 1),
+        );
+    }
+
     fn draw_header(&mut self, f: &mut Frame, area: Rect) {
         let subs = self.sessions.iter().flat_map(|s| &s.subs);
         let working = self
@@ -1639,6 +2636,23 @@ impl App {
         if working > 0 {
             spans.push(Span::styled("● ", Style::default().fg(Color::Green)));
             spans.push(Span::raw(format!("{working} working   ")));
+        }
+        if let Some(p) = self.requests.front() {
+            let what = match p.req {
+                Request::Askpass { .. } => "sudo password",
+                Request::Run { .. } => "run approval",
+            };
+            let more = self.requests.len() - 1;
+            let more = if more > 0 {
+                format!(" +{more}")
+            } else {
+                String::new()
+            };
+            spans.push(Span::styled(
+                format!(" ● {what} waiting{more} "),
+                Style::default().fg(Color::Black).bg(GOLD).bold(),
+            ));
+            spans.push(Span::raw("  "));
         }
         if waiting > 0 {
             // Clickable: jumps to the next session that needs you.
@@ -1885,13 +2899,22 @@ impl App {
 
         // Lay out every row, then show the window that contains the selection.
         let w = inner.width as usize;
-        let mut lines: Vec<(Line<'static>, Key)> = Vec::new();
+        let mut lines: Vec<(Line<'static>, Option<Key>)> = Vec::new();
         let mut sel_range = (0, 0);
-        for key in &self.rows {
+        let heads = sections(&self.rows);
+        for (i, key) in self.rows.iter().enumerate() {
+            // A section title scrolls into view together with its first row.
             let start = lines.len();
+            if let Some((_, title)) = heads.iter().find(|(j, _)| *j == i) {
+                let head = Line::from(Span::styled(
+                    format!(" {title}"),
+                    Style::default().fg(ACCENT).bold(),
+                ));
+                lines.push((head, None));
+            }
             let selected = Some(key) == self.sel.as_ref();
             for l in self.row_lines(key, w) {
-                lines.push((pad(l, w, selected), key.clone()));
+                lines.push((pad(l, w, selected), Some(key.clone())));
             }
             if selected {
                 sel_range = (start, lines.len());
@@ -1921,7 +2944,9 @@ impl App {
             .take(h)
             .enumerate()
             .map(|(i, (l, k))| {
-                self.hits.list_rows.push((inner.y + i as u16, k.clone()));
+                if let Some(k) = k {
+                    self.hits.list_rows.push((inner.y + i as u16, k.clone()));
+                }
                 l.clone()
             })
             .collect();
@@ -2091,6 +3116,48 @@ impl App {
                     ),
                 ])]
             }
+            Key::Shell(name) => {
+                let Some(s) = self.shell(name) else {
+                    return vec![];
+                };
+                let icon = if s.argv.is_empty() { " $ " } else { " ▶ " };
+                let l1 = fit(
+                    vec![
+                        Span::styled(icon, Style::default().fg(ACCENT).bold()),
+                        Span::styled(s.name.clone(), Style::default().bold()),
+                        Span::styled(format!("  {}", s.title), Style::default().fg(DIM)),
+                    ],
+                    width,
+                    2,
+                );
+                let (state, color) = match s.pane.exit_code {
+                    _ if s.pane.exited.is_none() => ("running".to_string(), Color::Green),
+                    Some(0) => ("exited 0".to_string(), DIM),
+                    Some(c) => (format!("exited {c}"), Color::Red),
+                    None => ("exited".to_string(), DIM),
+                };
+                let mut l2 = vec![
+                    Span::raw("   "),
+                    Span::styled(state, Style::default().fg(color)),
+                ];
+                if s.shared {
+                    l2.push(Span::raw(" "));
+                    l2.push(Span::styled(
+                        " shared ",
+                        Style::default().fg(Color::Black).bg(GOLD).bold(),
+                    ));
+                }
+                l2.push(Span::styled(
+                    format!(
+                        " · {} · {}",
+                        ago(s.started),
+                        short_path(&s.cwd.to_string_lossy())
+                    ),
+                    Style::default().fg(DIM),
+                ));
+                let flex = l2.len() - 1;
+                vec![Line::from(l1), Line::from(fit(l2, width, flex))]
+            }
             Key::Older => {
                 let n = self.older_count();
                 vec![Line::from(vec![
@@ -2139,6 +3206,9 @@ impl App {
         for p in &mut self.panes {
             p.resize(rows, cols);
         }
+        for s in &mut self.shells {
+            s.pane.resize(rows, cols);
+        }
 
         // Title: session name, then clickable Terminal | Log tabs for kg sessions.
         let (name, meta) = self.titles();
@@ -2162,6 +3232,10 @@ impl App {
             ] {
                 x = self.button(f, x, area.y, label, act, active) + 1;
             }
+        }
+        if matches!(&self.sel, Some(Key::Shell(n)) if self.shell(n).is_some()) {
+            let active = !self.diff_active;
+            x = self.button(f, x, area.y, " Terminal ", Action::ShowTerminal, active) + 1;
         }
         if let Some(d) = &self.diff {
             let name = d.path.rsplit('/').next().unwrap_or(&d.path).to_string();
@@ -2194,8 +3268,11 @@ impl App {
             return;
         }
         if self.showing_terminal() {
-            let id = self.sel_session_id().unwrap_or_default();
-            if let Some(p) = self.pane(&id) {
+            let who = match &self.sel {
+                Some(Key::Shell(n)) => n.clone(),
+                _ => "claude".to_string(),
+            };
+            if let Some(p) = self.sel_pane() {
                 p.signals.dirty.store(false, Ordering::Relaxed);
                 if typing {
                     p.signals.bell.store(false, Ordering::Relaxed);
@@ -2209,7 +3286,12 @@ impl App {
                 if back > 0 {
                     self.live_button(f, area, &format!(" ↑{back} lines · ↓ live "));
                 } else if let Some(e) = exited {
-                    let msg = format!(" claude {e} · press x to remove ");
+                    let mut msg = format!(" {who} {e} · press x to remove ");
+                    if matches!(self.sel, Some(Key::Shell(_))) {
+                        // Covers the status on the right (it says the same).
+                        let w = (area.width as usize).saturating_sub(4);
+                        msg = format!("{msg:<w$}");
+                    }
                     f.render_widget(
                         Line::from(msg).fg(GOLD),
                         Rect::new(area.x + 2, area.bottom() - 1, area.width - 4, 1),
@@ -2382,6 +3464,28 @@ impl App {
                 )
             }
             Some(Key::Older) => ("Inactive sessions".into(), String::new()),
+            Some(Key::Shell(n)) => {
+                let Some(s) = self.shell(n) else {
+                    return Default::default();
+                };
+                let state = match (&s.pane.exited, s.pane.exit_code) {
+                    (None, _) => "running".to_string(),
+                    (Some(_), Some(c)) => format!("exited {c}"),
+                    (Some(e), None) => e.clone(),
+                };
+                let shared = if s.shared {
+                    format!(" · shared: kg shell tail {}", s.name)
+                } else {
+                    " · private (S shares it)".to_string()
+                };
+                (
+                    format!("{} · {}", s.name, s.title),
+                    format!(
+                        " {state} · {}{shared} ",
+                        short_path(&s.cwd.to_string_lossy())
+                    ),
+                )
+            }
             None => Default::default(),
         }
     }
@@ -2414,14 +3518,28 @@ impl App {
         let mut x = area.x;
         if self.mode == Mode::Terminal {
             x = self.button(f, x, area.y, " ◂ Back ", Action::Leave, false) + 2;
+            let into = match &self.sel {
+                Some(Key::Shell(n)) => n.clone(),
+                _ => "Claude".to_string(),
+            };
+            let msg = match &self.status {
+                Some((m, at)) if at.elapsed() < Duration::from_secs(4) => {
+                    Line::from(m.clone()).fg(GOLD)
+                }
+                _ => Line::from(format!(
+                    "typing into {into} · Ctrl+Q back · Shift+PgUp scroll"
+                ))
+                .fg(DIM),
+            };
             f.render_widget(
-                Line::from("typing into Claude · Ctrl+Q back · Shift+PgUp scroll").fg(DIM),
+                msg,
                 Rect::new(x, area.y, area.width.saturating_sub(x - area.x), 1),
             );
             return;
         }
         let buttons = [
             (" New ", Action::New),
+            (" Shell ", Action::NewShell),
             (" Open ", Action::Open),
             (" Fork ", Action::Fork),
             (" Close ", Action::Close),
@@ -2443,6 +3561,12 @@ impl App {
         if matches!(&self.sel, Some(Key::Session(id)) if self.fork_of(id).is_some()) {
             x = self.button(f, x, area.y, " ⇧ Send back ", Action::SendBack, true) + 1;
         }
+        if let Some(Key::Shell(n)) = &self.sel
+            && let Some(shared) = self.shell(n).map(|s| s.shared)
+        {
+            let label = if shared { " Unshare " } else { " Share " };
+            x = self.button(f, x, area.y, label, Action::ToggleShare, !shared) + 1;
+        }
         let msg = match &self.status {
             Some((m, at)) if at.elapsed() < Duration::from_secs(4) => {
                 Line::from(format!(" {m}")).fg(GOLD)
@@ -2451,10 +3575,13 @@ impl App {
             _ if matches!(self.sel, Some(Key::Finished(_) | Key::Older)) => {
                 Line::from(" Enter or click: show / hide this group").fg(DIM)
             }
-            _ => {
-                Line::from(" ↑↓ select · Enter open · n new · x close · Tab terminal/log · ? help")
-                    .fg(DIM)
+            _ if matches!(self.sel, Some(Key::Shell(_))) => {
+                Line::from(" Enter type · S share with Claude · x close · ? help").fg(DIM)
             }
+            _ => Line::from(
+                " ↑↓ select · Enter open · n new · s shell · x close · Tab terminal/log · ? help",
+            )
+            .fg(DIM),
         };
         f.render_widget(
             msg,
@@ -2478,6 +3605,11 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("  ↑ ↓", "select"),
         ("  Enter", "open: type into it / resume it inside kg"),
         ("  n", "new Claude session"),
+        ("  s", "new terminal: your $SHELL in the launch directory"),
+        (
+            "  S",
+            "share / unshare a terminal's output with Claude (kg shell tail)",
+        ),
         ("  f", "fork: a copy with the same context, in parallel"),
         ("  b", "send a fork's result back to its main session"),
         ("  x  x", "close a kg session"),
@@ -2504,6 +3636,16 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ),
         ("  Ctrl+Q", "while typing: back to the list"),
         ("  q  q", "quit"),
+        ("", ""),
+        ("Requests from Claude (popups take every key)", ""),
+        (
+            "  sudo password",
+            "kg askpass (sudo -A): type it, Enter sends, Esc cancels",
+        ),
+        (
+            "  run approval",
+            "kg run: Enter / Run starts it in a shared terminal, Esc denies",
+        ),
         ("", ""),
         ("Hooks", ""),
         ("  kg hooks install", "exact states + desktop notifications"),
@@ -2821,4 +3963,176 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         out.push(line.trim_end().to_string());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A fake client: records replies, can hang up.
+    #[derive(Clone, Default)]
+    struct Fake {
+        got: Arc<Mutex<Vec<Reply>>>,
+        closed: Arc<Mutex<bool>>,
+    }
+
+    impl Peer for Fake {
+        fn send(&mut self, r: &Reply) -> bool {
+            self.got.lock().unwrap().push(r.clone());
+            !*self.closed.lock().unwrap()
+        }
+        fn hung_up(&self) -> bool {
+            *self.closed.lock().unwrap()
+        }
+    }
+
+    fn askpass() -> Request {
+        Request::Askpass {
+            prompt: "[sudo] password: ".into(),
+            command: Some("sudo true".into()),
+            session: None,
+        }
+    }
+
+    fn run() -> Request {
+        Request::Run {
+            argv: vec!["make".into(), "install".into()],
+            cwd: PathBuf::from("/tmp"),
+            session: Some("abc".into()),
+        }
+    }
+
+    #[test]
+    fn queue_drops_hung_up_clients() {
+        let mut q = Requests::default();
+        let (a, b, c) = (Fake::default(), Fake::default(), Fake::default());
+        q.push(askpass(), Box::new(a.clone()));
+        q.push(run(), Box::new(b.clone()));
+        q.push(askpass(), Box::new(c.clone()));
+        assert_eq!(q.prune(), 0);
+        *a.closed.lock().unwrap() = true;
+        *c.closed.lock().unwrap() = true;
+        assert_eq!(q.prune(), 2);
+        assert_eq!(q.len(), 1);
+        assert!(matches!(q.front().unwrap().req, Request::Run { .. }));
+        // Nothing was sent to the ones that left.
+        assert!(a.got.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn secret_is_sent_once_and_edited_in_place() {
+        let mut q = Requests::default();
+        let f = Fake::default();
+        q.push(askpass(), Box::new(f.clone()));
+        let p = q.front_mut().unwrap();
+        let cap = p.secret.capacity();
+        for c in "hunter2ä".chars() {
+            p.push_secret(c);
+        }
+        p.push_secret('\u{7}'); // control characters are ignored
+        p.pop_secret(); // removes the whole 'ä'
+        assert_eq!(p.secret, "hunter2");
+        // Edited inside the same buffer.
+        assert_eq!(p.secret.capacity(), cap);
+        p.clear_secret();
+        assert!(p.secret.is_empty());
+        p.push_secret('x');
+        assert!(q.send_secret());
+        assert!(q.is_empty());
+        assert_eq!(*f.got.lock().unwrap(), vec![Reply::Secret("x".into())]);
+    }
+
+    #[test]
+    fn secret_never_grows_past_its_buffer() {
+        let mut q = Requests::default();
+        q.push(askpass(), Box::new(Fake::default()));
+        let p = q.front_mut().unwrap();
+        for _ in 0..MAX_SECRET + 10 {
+            p.push_secret('a');
+        }
+        assert_eq!(p.secret.len(), p.secret.capacity());
+        assert!(p.secret.len() >= MAX_SECRET && p.secret.len() < MAX_SECRET + 10);
+    }
+
+    #[test]
+    fn deny_and_take_front() {
+        let mut q = Requests::default();
+        let (a, b) = (Fake::default(), Fake::default());
+        q.push(askpass(), Box::new(a.clone()));
+        q.push(run(), Box::new(b.clone()));
+        assert!(q.answer(&Reply::Denied("cancelled".into())));
+        assert_eq!(
+            *a.got.lock().unwrap(),
+            vec![Reply::Denied("cancelled".into())]
+        );
+        let (req, mut peer) = q.take_front().unwrap();
+        assert_eq!(req, run());
+        assert!(q.is_empty());
+        peer.send(&Reply::Started {
+            shell: "run-1".into(),
+        });
+        assert_eq!(b.got.lock().unwrap().len(), 1);
+        assert!(!q.answer(&Reply::Denied("x".into())));
+    }
+
+    #[test]
+    fn names_are_unique_and_safe() {
+        assert_eq!(alloc_name("run", |_| false), "run-1");
+        let taken = ["shell-1", "shell-2", "shell-4"];
+        assert_eq!(alloc_name("shell", |n| taken.contains(&n)), "shell-3");
+        assert_eq!(alloc_name("a b", |_| false), "a-b-1");
+    }
+
+    #[test]
+    fn command_quoting_for_display() {
+        let q = |a: &[&str]| quote_command(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(q(&["sudo", "pacman", "-Syu"]), "sudo pacman -Syu");
+        assert_eq!(
+            q(&["sh", "-c", "echo hi; read x"]),
+            "sh -c 'echo hi; read x'"
+        );
+        assert_eq!(q(&["echo", "it's", ""]), r"echo 'it'\''s' ''");
+        assert_eq!(q(&["printf", "a\nb\x1b[2J"]), r"printf $'a\nb\e[2J'");
+        assert_eq!(q(&["x", "a'\\\u{7}"]), r"x $'a\'\\\u0007'");
+        assert_eq!(q(&["cp", "/a/b.txt", "~/x y"]), "cp /a/b.txt '~/x y'");
+    }
+
+    #[test]
+    fn rows_with_shells() {
+        let shells = vec![
+            (
+                "shell-1".to_string(),
+                "zsh".to_string(),
+                "/home/u".to_string(),
+            ),
+            (
+                "run-1".to_string(),
+                "sudo make install".to_string(),
+                "/tmp/p".to_string(),
+            ),
+        ];
+        let all = shell_rows(&shells, "");
+        assert_eq!(
+            all,
+            vec![Key::Shell("shell-1".into()), Key::Shell("run-1".into())]
+        );
+        assert_eq!(
+            shell_rows(&shells, "make"),
+            vec![Key::Shell("run-1".into())]
+        );
+        assert_eq!(
+            shell_rows(&shells, "/home"),
+            vec![Key::Shell("shell-1".into())]
+        );
+        assert!(shell_rows(&shells, "nothing").is_empty());
+
+        // Section titles only appear when terminals are listed.
+        let mut rows = all.clone();
+        rows.push(Key::Session("s1".into()));
+        rows.push(Key::Older);
+        assert_eq!(sections(&rows), vec![(0, "Terminals"), (2, "Sessions")]);
+        assert_eq!(sections(&all), vec![(0, "Terminals")]);
+        assert!(sections(&[Key::Session("s1".into()), Key::Older]).is_empty());
+    }
 }

@@ -288,7 +288,11 @@ pub(crate) fn content(kind: Kind, ev: &HookEvent) -> Content {
 /// notify-send arguments (without the program name). Summary and body come
 /// after `--`, so text starting with `-` is never parsed as an option.
 pub(crate) fn notify_args(kind: Kind, ev: &HookEvent) -> Vec<String> {
-    let c = content(kind, ev);
+    content_args(&content(kind, ev), &ev.session_id)
+}
+
+/// notify-send arguments for any content (`session_id` may be empty).
+fn content_args(c: &Content, session_id: &str) -> Vec<String> {
     let body = match &c.message {
         Some(m) => format!("{}: {m}", c.project),
         None => c.project.clone(),
@@ -298,12 +302,11 @@ pub(crate) fn notify_args(kind: Kind, ev: &HookEvent) -> Vec<String> {
         format!("--urgency={}", c.urgency),
         "--icon=utilities-terminal".to_string(),
     ];
-    if !ev.session_id.is_empty() {
+    if !session_id.is_empty() {
         // Lets daemons that honour it (swaync, dunst) replace this session's
         // previous notification instead of stacking.
         args.push(format!(
-            "--hint=string:x-canonical-private-synchronous:kg-{}",
-            ev.session_id
+            "--hint=string:x-canonical-private-synchronous:kg-{session_id}"
         ));
     }
     args.push("--".to_string());
@@ -610,25 +613,43 @@ fn spawn_detached(program: &str, args: &[String]) {
 }
 
 fn send(kind: Kind, ev: &HookEvent, focus_file: &Path) {
+    send_content(&content(kind, ev), &ev.session_id, focus_file);
+}
+
+fn send_content(c: &Content, session_id: &str, focus_file: &Path) {
     let backend = select_backend(cfg!(target_os = "macos"), cfg!(unix), Available::detect());
     match backend {
-        Backend::NotifySend => spawn_helper(&notify_args(kind, ev), &ev.session_id, focus_file),
+        Backend::NotifySend => spawn_helper(&content_args(c, session_id), session_id, focus_file),
         Backend::TerminalNotifier => {
             let bundle = terminal_bundle_id(
                 std::env::var("__CFBundleIdentifier").ok().as_deref(),
                 std::env::var("TERM_PROGRAM").ok().as_deref(),
             );
-            let args = terminal_notifier_args(
-                &content(kind, ev),
-                &ev.session_id,
-                focus_file,
-                bundle.as_deref(),
-            );
+            let args = terminal_notifier_args(c, session_id, focus_file, bundle.as_deref());
             spawn_detached("terminal-notifier", &args);
         }
-        Backend::Osascript => spawn_detached("osascript", &osascript_args(&content(kind, ev))),
+        Backend::Osascript => spawn_detached("osascript", &osascript_args(c)),
         Backend::None => {}
     }
+}
+
+/// A notification raised by the TUI itself (a sudo password or a command approval is
+/// waiting). `body` is shown as is, so it must never contain a secret. A click focuses
+/// `session_id` (may be empty) like hook notifications do. `KG_NOTIFY=0` disables it.
+pub fn tui_request(summary: &'static str, body: &str, cwd: Option<&str>, session_id: &str) {
+    if !Config::from_env().enabled {
+        return;
+    }
+    let body = body.trim();
+    let c = Content {
+        summary,
+        urgency: "critical",
+        project: project_name(cwd),
+        message: (!body.is_empty()).then(|| truncate_chars(body, MAX_MESSAGE_CHARS)),
+    };
+    let dir = state_dir();
+    let _ = crate::hooks::ensure_private_dir(&dir);
+    send_content(&c, session_id, &dir.join("focus"));
 }
 
 fn on_event_inner(ev: &HookEvent) {
