@@ -38,6 +38,9 @@ End*, which splits his mind into parallel threads. That is the whole connection.
 - **Forks**: a second agent with the same context, running in parallel, known to the main agent.
 - **Exact states and desktop notifications** through Claude Code hooks: know the moment a session
   needs you.
+- **sudo and interactive commands for Claude**: `sudo -A` asks for the password in kg (it never
+  reaches Claude), `kg run` runs installers and other prompting commands in a kg shell where you
+  answer, and shells you share can be read by Claude.
 - **Usage view** (`Ctrl+U`): plan limits and token totals without typing `/usage`.
 - **Scriptable**: `kg ls --json`, `kg tail`, `kg wait`, `kg result`, so agents can watch each
   other.
@@ -125,6 +128,33 @@ With hooks installed, Claude Code tells `kg` about every event directly, so:
 Environment: `KG_NOTIFY=0` turns notifications off; `KG_NOTIFY_STOP=1` also notifies when Claude
 finishes a turn. Sessions started before installing need a restart to pick up the hooks.
 
+## sudo and interactive commands
+
+Claude Code's Bash tool has no terminal, so `sudo` cannot ask for a password and interactive
+commands (installers asking questions, `ssh` host-key prompts, ...) hang or fail. With kg running
+and `kg hooks install` done, Claude gets three ways around that:
+
+- **`sudo -A <cmd>`**: `kg hooks install` sets `SUDO_ASKPASS` for Claude sessions (in the `env`
+  of `~/.claude/settings.json`) to a small wrapper that runs `kg askpass`. sudo calls it, kg shows
+  a password prompt with the command that asks, you type the password (or deny), and it goes
+  straight back to sudo.
+- **`kg run -- <cmd>`**: kg shows an approval prompt with the command and its directory. Once you
+  approve, the command runs in a kg shell pane where you can type passwords and answers yourself;
+  Claude gets its output and exit code (`126` if you deny it).
+- **Shared shells**: shell panes can be shared with Claude, which reads their output with
+  `kg shell list` and `kg shell tail <name>` (output only, never your keystrokes).
+
+**Your password never reaches Claude or the disk.** It travels from kg's prompt over a private
+Unix socket (`~/.local/state/kg/kg.sock`, mode 0600 in a 0700 directory) to `kg askpass`, which
+prints it only to sudo's pipe; it is not logged, and kg wipes its copies after use. Shared-shell
+logs contain only terminal output, and password prompts do not echo. If kg is not running,
+`kg askpass` asks on the terminal when there is one, and otherwise fails with a clear message.
+
+Setup is part of `kg hooks install` (Linux and macOS). A `SUDO_ASKPASS` you already set is kept
+and reported; `kg hooks uninstall` removes only kg's value and the wrapper. With it installed,
+kg's SessionStart hook tells each new session to use `sudo -A` and `kg run` and never to ask
+you for a password. sudo's own credential cache (`timestamp_timeout`) applies as usual.
+
 ## Controls
 
 **Mouse**
@@ -196,7 +226,12 @@ kg tail <id> [-f] [-n N] [--full] [--json]
                                   # print a transcript (-f follows)
 kg wait <id>... [--timeout SECS]  # block until agents finish (exit 0 ok, 3 some failed, 2 timeout)
 kg result <id> [--json]           # an agent's final answer
-kg hooks install|uninstall|status # Claude Code hooks: exact states, notifications, forks
+kg hooks install|uninstall|status # Claude Code hooks: exact states, notifications, forks, sudo
+kg askpass [PROMPT]               # SUDO_ASKPASS helper: the password is typed in kg
+kg run [--timeout S] [--cwd D] -- CMD...
+                                  # run an interactive command in kg after approval
+kg shell list [--json]            # shells shared with Claude
+kg shell tail [NAME] [-n N] [-f] [--json]
 kg statusline [--then CMD]        # status line command: records plan limits for kg
 ```
 

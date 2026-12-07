@@ -18,3 +18,13 @@ your background subagents and other Claude sessions are doing:
 
 Use these to check on background subagents instead of guessing, and to see what sibling
 sessions in the same directory are working on before touching shared files.
+
+## Root and interactive commands (with `kg` running)
+
+Your Bash tool has no terminal. Never ask the user for a password; instead:
+
+- `sudo -A <cmd>` for root: the user types the password in kg, you never see it.
+- `kg run -- <cmd>` for other commands that prompt (installers, questions): the user approves
+  and answers in kg; you get the output and exit code (126 = denied, 1 = kg not running). Run
+  long ones in the background.
+- `kg shell list` / `kg shell tail <name> -n 50` show terminals the user shared with you.

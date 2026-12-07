@@ -115,7 +115,8 @@ fn now_ms() -> u64 {
 /// call `crate::notify::on_event` and update forks (`crate::forks`). Must be
 /// fast and never fail. Prints nothing, except one JSON object
 /// (`hookSpecificOutput.additionalContext`) when a parent session should be
-/// told about its forks.
+/// told about its forks, or on SessionStart when kg's sudo askpass is
+/// installed (`crate::sudo::add_note`).
 pub fn run_hook() -> Result<()> {
     let input = read_stdin_capped();
     let Some(ev) = record(&events_path(), &input, now_ms()) else {
@@ -131,7 +132,14 @@ pub fn run_hook() -> Result<()> {
         } else {
             None
         };
-        crate::forks::on_hook_event(&ev, last.as_deref())
+        let forks = crate::forks::on_hook_event(&ev, last.as_deref());
+        // Tell new (and compacted) sessions how to run sudo / interactive commands.
+        let note = if ev.event == "SessionStart" {
+            crate::sudo::session_note()
+        } else {
+            None
+        };
+        crate::sudo::add_note(&ev.event, forks, note)
     });
     std::panic::set_hook(prev);
     if let Ok(Some(json)) = out {

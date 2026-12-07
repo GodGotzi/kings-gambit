@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- sudo and interactive commands for Claude (the Bash tool has no terminal):
+  - `kg askpass`, a `SUDO_ASKPASS` helper: `sudo -A` asks for the password in kg (prompt shows the
+    command). The password goes over kg's private socket straight to sudo; it never reaches
+    Claude, a log or the disk. Without kg it asks on the terminal, or fails with a clear message.
+  - `kg run [--timeout SECS] [--cwd DIR] -- CMD...`: after the user approves in kg, the command
+    runs in a kg shell pane where the user answers prompts; its output is streamed back and
+    `kg run` exits with its code (126 denied, 124 timeout, 125 kg quit, 1 kg not running).
+  - `kg shell list [--json]` and `kg shell tail [NAME] [-n N] [-f] [--json]`: read the output of
+    shell panes the user shared, with exit codes.
+  - `kg hooks install` writes a `kg-askpass` wrapper to kg's state directory and sets
+    `env.SUDO_ASKPASS` in `~/.claude/settings.json` (an existing value is kept; `uninstall` removes
+    only kg's; `status` shows it). With it installed, the SessionStart hook tells Claude to use
+    `sudo -A` and `kg run` and never to ask for a password.
+
 ## [0.3.1] - 2026-12-07
 
 ### Added

@@ -138,6 +138,48 @@ is then whatever it said last, not a finished answer). `--json` prints
 `{"id","kind","session_id","state","outcome","finished","text"}`; `outcome` is as in `kg ls`
 (always `unknown` for a session).
 
+## sudo and interactive commands
+
+The Bash tool has no terminal, so prompts cannot be answered there. With kg running and
+`kg hooks install` done (which sets `SUDO_ASKPASS`), use these instead. kg's SessionStart hook
+reminds every session of them.
+
+**`sudo -A <cmd>`.** sudo runs kg's askpass helper; the user sees a password prompt in kg with
+the command, and types the password there. Claude never sees it, so **never ask the user for
+their password** and never put one on a command line. If the user denies, sudo fails like a
+wrong password (`kg: password request denied` on stderr). If kg is not running, it fails with
+`kg askpass: kg is not running and there is no terminal; ...`: ask the user to start kg, or to
+run the command themselves.
+
+**`kg run [--timeout SECS] [--cwd DIR] -- <cmd> [args...]`** for anything else that prompts
+(installers asking questions, `passwd`, `ssh` asking about host keys, a `sudo` that ignores `-A`).
+kg shows an approval prompt; once approved the command runs in a kg shell pane where the user
+answers. `kg run` prints `kg: running in shell <name> ...` on stderr, streams the command's output
+(ANSI-stripped) to stdout, and exits with its exit code.
+
+| Exit code | Meaning                                                                       |
+|-----------|-------------------------------------------------------------------------------|
+| N         | The command's own exit code                                                   |
+| 126       | The user denied running it                                                    |
+| 124       | `--timeout` reached: still waiting for approval, or the command keeps running in kg (then follow it with `kg shell tail <name> -f`) |
+| 125       | kg quit before the command finished                                           |
+| 1         | kg is not running (nobody could approve it)                                   |
+
+It blocks while the user answers, so run long commands in the background (or with
+`--timeout`, below your Bash tool's own timeout) and check back.
+
+**`kg shell list [--json]`** lists the shell panes the user shared with you (and `kg run` shells):
+name, state (`running` or `exit N`), last output, title, working directory. `--json` gives an
+array of `{"name","title","argv","command","cwd","started_ms","exit","running","session",
+"last_write_ms","size","log"}`.
+
+**`kg shell tail [NAME] [-n N] [-f] [--json]`** prints the last `N` lines (default 50, `0` = all)
+of a shell's output; without a name, the most recently active shell. The exit code, when known,
+is printed on stderr (`kg: shell run-1 exited with code 0`). `-f` keeps printing until the
+command has exited and gone quiet for a second (an interactive shell is followed until Ctrl+C,
+so don't use `-f` on one from the Bash tool). `--json` prints one object with the metadata and
+`text`; with `-f`, JSON lines `{"name","text"}` and finally `{"name","exit"}`.
+
 ## Ids and `self`
 
 Every command takes a full id or any unique prefix (a leading `agent-` is ignored). An exact id

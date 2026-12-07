@@ -10,8 +10,10 @@ mod hooks;
 mod ipc;
 mod notify;
 mod pane;
+mod shellcmd;
 mod shelllog;
 mod statusline;
+mod sudo;
 mod transcript;
 mod tree;
 mod usage;
@@ -107,9 +109,64 @@ enum Cmd {
         #[arg(long, value_name = "COMMAND")]
         then: Option<String>,
     },
+    /// Password helper for `sudo -A` (SUDO_ASKPASS): the user types the password in kg.
+    /// Prints it on stdout for sudo; exit 1 if denied or kg is not running and there is no terminal.
+    Askpass {
+        /// The prompt sudo shows (default "Password:").
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        prompt: Vec<String>,
+    },
+    /// Run an interactive command (password prompts, questions) in a kg shell pane after the
+    /// user approves it there; prints its output and exits with its code (126 denied, 124
+    /// timeout, 125 kg went away, 1 kg not running).
+    Run {
+        /// Give up waiting after this many seconds (the command keeps running in kg).
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<f64>,
+        /// Working directory for the command (default: the current directory).
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// The command and its arguments, after `--`.
+        #[arg(
+            required = true,
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "CMD"
+        )]
+        argv: Vec<String>,
+    },
+    /// Shell panes the user shared with Claude (their output, read-only).
+    Shell {
+        #[command(subcommand)]
+        action: ShellCmd,
+    },
     /// Internal: called by Claude Code hooks. Reads the event JSON on stdin.
     #[command(hide = true)]
     Hook,
+}
+
+#[derive(Subcommand)]
+enum ShellCmd {
+    /// List shared shells: name, state (running / exit code), last output, title, cwd.
+    List {
+        /// JSON array of objects (name, title, command, cwd, exit, session, ...).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the end of a shared shell's output (default: the most recently active one).
+    Tail {
+        /// Shell name or unique prefix.
+        name: Option<String>,
+        /// How many lines (0 = all).
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+        /// Keep printing new output until the shell's command exits.
+        #[arg(short, long)]
+        follow: bool,
+        /// JSON: one object with the metadata and `text` (with -f: JSON lines).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -164,6 +221,27 @@ fn main() -> anyhow::Result<()> {
         }
         Some(Cmd::Result { id, json }) => cli::result(&id, json),
         Some(Cmd::Statusline { then }) => statusline::run_statusline(then.as_deref()),
+        Some(Cmd::Askpass { prompt }) => std::process::exit(sudo::askpass(&prompt)),
+        Some(Cmd::Run { timeout, cwd, argv }) => {
+            let code = shellcmd::run(argv, cwd, timeout)?;
+            std::process::exit(code)
+        }
+        Some(Cmd::Shell { action }) => match action {
+            ShellCmd::List { json } => shellcmd::shell_list(json),
+            ShellCmd::Tail {
+                name,
+                lines,
+                follow,
+                json,
+            } => shellcmd::shell_tail(
+                name.as_deref(),
+                &shellcmd::TailOpts {
+                    lines,
+                    follow,
+                    json,
+                },
+            ),
+        },
         Some(Cmd::Hook) => {
             let _ = hooks::run_hook();
             Ok(())
@@ -188,6 +266,7 @@ fn main() -> anyhow::Result<()> {
                             "status line: kept your existing one ({cmd}); to show kg usage chain it: kg statusline --then '{cmd}'"
                         ),
                     }
+                    sudo::report_install(&settings, &bin)?;
                 }
                 HooksCmd::Uninstall => {
                     if hooks::uninstall(&settings)? {
@@ -198,6 +277,7 @@ fn main() -> anyhow::Result<()> {
                     if statusline::uninstall_statusline(&settings)? {
                         println!("kg status line removed");
                     }
+                    sudo::report_uninstall(&settings)?;
                 }
                 HooksCmd::Status => {
                     let on = hooks::is_installed(&settings);
@@ -216,6 +296,7 @@ fn main() -> anyhow::Result<()> {
                         },
                         statusline::usage_path().display()
                     );
+                    sudo::report_status(&settings);
                 }
             }
             Ok(())
