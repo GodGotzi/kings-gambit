@@ -1,6 +1,7 @@
 //! King's Gambit (`kg`): command a board of Claude Code agents from one terminal.
 
 mod app;
+mod changes;
 mod cli;
 mod discovery;
 mod forks;
@@ -9,6 +10,7 @@ mod notify;
 mod pane;
 mod statusline;
 mod transcript;
+mod tree;
 mod usage;
 
 use clap::{Parser, Subcommand};
