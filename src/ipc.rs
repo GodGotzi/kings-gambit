@@ -13,6 +13,9 @@
 //!   command runs in a shell pane (its output goes to `shelllog::log_path(name)`),
 //!   then `{"reply":"exit","code":N}` when it ends; or `{"reply":"denied",..}`.
 
+// The protocol is only spoken over a Unix socket; elsewhere nothing constructs it.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -197,7 +200,9 @@ mod unix {
         /// Next reply, waiting at most `timeout` (`None` = forever). `Ok(None)`: the TUI
         /// closed the connection (it quit).
         pub fn recv(&mut self, timeout: Option<Duration>) -> io::Result<Option<Reply>> {
-            self.reader.get_ref().set_read_timeout(timeout)?;
+            // macOS refuses (EINVAL) once the peer has closed its end; the read below then
+            // still returns the buffered replies or EOF, so the error is not worth failing on.
+            let _ = self.reader.get_ref().set_read_timeout(timeout);
             loop {
                 match read_line(&mut self.reader)? {
                     None => return Ok(None),

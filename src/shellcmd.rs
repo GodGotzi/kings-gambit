@@ -51,6 +51,7 @@ fn copy_from(f: &mut File, offset: u64, out: &mut Vec<u8>) -> io::Result<u64> {
 
 impl LogFollower {
     /// Follow from the start of the log (it may not exist yet).
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn new(path: PathBuf) -> Self {
         LogFollower {
             path,
