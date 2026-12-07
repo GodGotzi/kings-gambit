@@ -11,6 +11,7 @@ mod notify;
 mod pane;
 mod statusline;
 mod transcript;
+mod tree;
 mod usage;
 
 use clap::{Parser, Subcommand};
