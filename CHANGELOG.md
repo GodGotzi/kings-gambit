@@ -7,8 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-07
 ### Added
 
+- Screenshots for background tasks, the sudo popup, `kg run` approval and shell panes.
 - Background commands (Bash `run_in_background`) and Monitors are listed under their session like
   subagents, with `$` / `◉` icons, state and age. The detail view shows the output tail or the
   monitor's events. Also in `kg ls` and `kg ls --json` (`tasks`).
@@ -148,5 +150,6 @@ native Windows does not compile yet (use WSL2).
 - Crash log and `CLAUDE_CONFIG_DIR` support for `kg hooks`.
 - Documentation: README, `docs/install.md`, `docs/claude-integration.md`, `docs/RELEASE-PLAN.md`.
 
-[Unreleased]: https://github.com/GodGotzi/kings-gambit/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/GodGotzi/kings-gambit/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/GodGotzi/kings-gambit/compare/v0.3.1...v0.4.0
 [0.1.0]: https://github.com/GodGotzi/kings-gambit/releases/tag/v0.1.0

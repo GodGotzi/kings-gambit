@@ -118,6 +118,26 @@ class Log:
             self.lines.append(self._base(type="user", message={"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": tid, "content": result, "is_error": err}]}))
 
+    def bg(self, name, inp, task_id, result_extra=None):
+        """A background Bash command or a Monitor and the tool result that names its task."""
+        tid = "toolu_" + uuid.uuid4().hex[:20]
+        self.asst([{"type": "tool_use", "id": tid, "name": name, "input": inp}], 150)
+        self.t += 1.2
+        res = {"backgroundTaskId": task_id, **(result_extra or {})} if name == "Bash" else \
+            {"taskId": task_id, "timeoutMs": inp.get("timeout_ms", 3600000), "persistent": False}
+        self.lines.append(self._base(type="user", toolUseResult=res, message={"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": tid, "content": f"Started {task_id}"}]}))
+
+    def note(self, task_id, status=None, summary=None, event=None):
+        """A task notification as Claude Code queues it: status = finished, event = monitor line."""
+        x = f"<task-notification>\n<task-id>{task_id}</task-id>\n"
+        x += f"<status>{status}</status>\n" if status else ""
+        x += f"<summary>{summary}</summary>\n" if summary else ""
+        x += f"<event>{event}</event>\n" if event else ""
+        self.t += 2
+        self.lines.append({"type": "queue-operation", "operation": "enqueue", "timestamp": iso(self.t),
+                           "sessionId": self.sid, "content": x + "</task-notification>"})
+
     def save(self, mtime, title=None):
         with open(self.path, "w") as f:
             if title:
@@ -179,6 +199,27 @@ a.tool("Edit", {"file_path": "src/lib.rs", "old_string": "pub mod http;", "new_s
 a.tool("Bash", {"command": "cargo check --all-targets", "description": "Type-check the workspace"},
        "    Checking acme-api v2.4.0 (/home/dev/acme-api)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.82s")
 a.text("Compiles. Waiting on the subagents before I run the whole suite.")
+a.t = max(a.t, NOW - 150)
+# background work: a dev server, a monitor on its log, a finished build and a failed seed
+os.makedirs(f"{out}/bg")
+def bgfile(name, text, age):
+    path = f"{out}/bg/{name}"
+    open(path, "w").write(text)
+    os.utime(path, (NOW - age, NOW - age))
+    return path
+a.bg("Bash", {"command": "npm run build:release", "description": "Build release bundle", "run_in_background": True},
+     "bbuild00001", {"backgroundOutputPath": bgfile("build.log", "vite v5.4 building for production...\n✓ 412 modules transformed.\ndist/app.js  184.2 kB\n✓ built in 9.31s\n", 900)})
+a.note("bbuild00001", "completed", 'Background command "Build release bundle" completed (exit code 0)')
+a.bg("Bash", {"command": "npm run db:seed", "description": "Seed the test database", "run_in_background": True},
+     "bseed000002", {"backgroundOutputPath": bgfile("seed.log", "seeding users... ok\nseeding sessions...\nError: relation \"sessions\" does not exist\n", 45)})
+a.note("bseed000002", "failed", 'Background command "Seed the test database" failed (exit code 1)')
+a.bg("Bash", {"command": "npm run dev", "description": "Dev server on :8080", "run_in_background": True},
+     "bdev000003", {"backgroundOutputPath": bgfile("dev.log", "> acme-api@2.4.0 dev\n> tsx watch src/server.ts\n\n[12:04:11] listening on http://localhost:8080\n[12:04:19] GET /health 200 2ms\n[12:05:02] GET /v1/users 200 14ms\n[12:05:40] POST /v1/login 200 31ms\n[12:06:13] GET /v1/users/42 200 9ms\n", 6)})
+a.bg("Monitor", {"command": "tail -f logs/api.log | grep --line-buffered -E 'ERROR|WARN'",
+                 "description": "Watch API errors", "timeout_ms": 3600000}, "mwatch00004")
+a.note("mwatch00004", event="WARN token near expiry user=42")
+a.note("mwatch00004", event="ERROR db pool exhausted (20/20 in use)")
+a.note("mwatch00004", event="WARN slow query 1.8s on sessions")
 a.tool("Bash", {"command": "cargo test --lib auth", "description": "Run the auth unit tests"})
 a.save(NOW - 1.5, "Refactor auth middleware")
 

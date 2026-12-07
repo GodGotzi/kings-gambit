@@ -2577,7 +2577,7 @@ impl App {
                     l.push(Line::from(format!("  … +{cut} more lines")).fg(DIM));
                 }
                 l.push(Line::from(""));
-                l.extend(label("in", cwd.to_string_lossy().to_string()));
+                l.extend(label("in", short_path(&cwd.to_string_lossy())));
                 l.extend(label("session", self.session_label(session.as_deref())));
                 l.push(Line::from(""));
                 l.push(
@@ -3982,19 +3982,16 @@ fn task_look(t: &Task) -> (&'static str, Color) {
     (icon, color)
 }
 
-/// The short status text after a task's description.
+/// The short status text after a task's description (kept short: the list is narrow).
 fn task_meta(t: &Task) -> String {
-    let age = ago(t.activity);
     let events = t.info.events_total;
     match (t.info.kind, t.state) {
-        (crate::transcript::BgKind::Monitor, TaskState::Running) => {
-            format!("watching · {events} events · {age}")
+        (crate::transcript::BgKind::Monitor, TaskState::Running) if events > 0 => {
+            format!("{events} events")
         }
-        (crate::transcript::BgKind::Monitor, s) => {
-            format!("{} · {events} events · {age}", s.label())
-        }
-        (_, TaskState::Running) => format!("running · {age}"),
-        (_, s) => format!("{} · {age}", s.label()),
+        (crate::transcript::BgKind::Monitor, TaskState::Running) => "watching".into(),
+        (_, TaskState::Running) => "running".into(),
+        (_, s) => format!("{} · {}", s.label(), ago(t.activity)),
     }
 }
 
