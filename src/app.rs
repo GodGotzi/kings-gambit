@@ -69,6 +69,7 @@ enum Action {
     NextNeedsInput,
     Usage,
     Tree,
+    PinTree,
     ShowDiff,
     Leave,
     Fork,
@@ -860,6 +861,18 @@ impl App {
                     self.quit = true;
                 }
             }
+            Action::PinTree => {
+                self.tree.pinned = !self.tree.pinned;
+                let msg = if self.tree.pinned {
+                    format!(
+                        "Files pinned to the launch directory ({})",
+                        short_path(&self.launch_dir.to_string_lossy())
+                    )
+                } else {
+                    "Files follow the selected session again".to_string()
+                };
+                self.flash(msg);
+            }
             Action::Tree => {
                 // hidden -> focused -> (focused again: hidden); `t` / Esc inside the tree only unfocuses
                 if !self.show_tree {
@@ -1248,6 +1261,10 @@ impl App {
                     self.tree_focus = false;
                     return;
                 }
+                KeyCode::Char('p') if !ctrl => {
+                    self.act(Action::PinTree);
+                    return;
+                }
                 KeyCode::Char('q' | '?' | 'u' | '!' | '/') | KeyCode::Tab => {}
                 _ if ctrl => {}
                 _ => {
@@ -1271,6 +1288,7 @@ impl App {
         }
         match k.code {
             KeyCode::Char('t') if !ctrl => self.act(Action::Tree),
+            KeyCode::Char('p') if !ctrl => self.act(Action::PinTree),
             KeyCode::Char('u') if ctrl => self.act(Action::Usage),
             KeyCode::Char('q') => self.act(Action::Quit),
             KeyCode::Char('/') => {
@@ -1511,11 +1529,14 @@ impl App {
     }
 
     fn draw_tree(&mut self, f: &mut Frame, area: Rect) {
-        let root = self
-            .sel_session_id()
-            .and_then(|id| self.session(&id).map(|s| PathBuf::from(&s.cwd)))
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| self.launch_dir.clone());
+        let root = if self.tree.pinned {
+            self.launch_dir.clone()
+        } else {
+            self.sel_session_id()
+                .and_then(|id| self.session(&id).map(|s| PathBuf::from(&s.cwd)))
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| self.launch_dir.clone())
+        };
         self.changes.set_root(Some(root.clone()));
         if self.diff.as_ref().is_some_and(|d| d.root != root) {
             self.diff = None;
@@ -2472,6 +2493,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
         (
             "  t",
             "file tree: focus, unfocus, hide (↑↓ ←→ Enter, c = changed only)",
+        ),
+        (
+            "  p",
+            "pin the Files panel to the launch directory (press again to follow the session)",
         ),
         (
             "  tree Enter",

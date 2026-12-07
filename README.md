@@ -149,6 +149,7 @@ alacritty and most terminals).
 | `n`                | New session in the launch directory                                 |
 | `f`                | Fork the selected session (see below)                               |
 | `t`                | Focus the Files panel (`c` changed only, `n` next change, `Enter` opens the diff) |
+| `p`                | Pin the Files panel to the directory `kg` was started in (press again to follow the selected session) |
 | `Ctrl+U`           | Usage: plan limits and token totals                                 |
 | `b`                | Send a fork's result back to its main session                       |
 | `x`                | Close a kg-run session (press twice)                                |

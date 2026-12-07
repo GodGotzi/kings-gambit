@@ -14,6 +14,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const ACCENT: Color = Color::Rgb(180, 140, 255);
 const DIM: Color = Color::DarkGray;
+const GOLD: Color = Color::Rgb(232, 185, 35);
 const SEL_BG: Color = Color::Rgb(45, 40, 62);
 const BTN_BG: Color = Color::Rgb(50, 50, 64);
 const DIR_FG: Color = Color::Rgb(130, 170, 255);
@@ -28,6 +29,8 @@ pub struct TreeState {
     selected: Option<String>,
     offset: usize,
     only_changed: bool,
+    /// Show the launch directory instead of the selected session's (toggled in the app).
+    pub pinned: bool,
     /// Scroll the selection into view at the next draw.
     follow: bool,
     last_h: usize,
@@ -174,9 +177,10 @@ impl TreeState {
 
     /// Forget expansion/selection/scroll (the project root changed).
     pub fn reset(&mut self) {
-        let only_changed = self.only_changed;
+        let (only_changed, pinned) = (self.only_changed, self.pinned);
         *self = Self::new();
         self.only_changed = only_changed;
+        self.pinned = pinned;
     }
 
     /// Notice a changed root and auto-expand directories with changes once.
@@ -546,8 +550,11 @@ fn row_line(row: &Row, w: usize, cols: &Cols, level: u8, selected: bool) -> Line
     }
 }
 
-fn title_spans(snap: &Snapshot, full: bool, counts: bool) -> Vec<Span<'static>> {
+fn title_spans(snap: &Snapshot, full: bool, counts: bool, pinned: bool) -> Vec<Span<'static>> {
     let mut v = vec![Span::raw(" Files ").bold()];
+    if pinned {
+        v.push(Span::styled("⌂ launch dir ", Style::default().fg(GOLD)));
+    }
     if full && snap.total_files_changed > 0 {
         v.push(Span::styled(
             format!(" {} changed", snap.total_files_changed),
@@ -585,9 +592,9 @@ pub fn draw(
     let min_chip = 3 + 2;
     let title = [(true, true), (true, false), (false, false)]
         .into_iter()
-        .map(|(a, b)| title_spans(snap, a, b))
+        .map(|(a, b)| title_spans(snap, a, b, state.pinned))
         .find(|t| spans_width(t) + min_chip + 2 <= area.width as usize)
-        .unwrap_or_else(|| title_spans(snap, false, false));
+        .unwrap_or_else(|| title_spans(snap, false, false, state.pinned));
     let tw = spans_width(&title);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.1] - 2026-12-07
 
+### Added
+
+- `p` pins the Files panel to the directory `kg` was started in, instead of the selected
+  session's working directory (which can differ, e.g. for a session started in `~`); press `p`
+  again to follow the selected session. The panel title shows `⌂ launch dir` while pinned.
+
 ### Changed
 
 - README: screenshots now show the Files panel and the diff tab, with a feature list, platform
