@@ -3,6 +3,7 @@
 mod app;
 mod changes;
 mod cli;
+mod diffview;
 mod discovery;
 mod forks;
 mod hooks;
