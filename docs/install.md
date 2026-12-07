@@ -8,7 +8,7 @@ box-drawing glyphs. From v0.2 on, prebuilt binaries and packages are available t
 |----------|--------|
 | Linux | Supported. Developed and tested on CachyOS with Hyprland. |
 | macOS | Should build and run (all dependencies are cross-platform). Untested by the author. Desktop notifications do **not** work yet. |
-| Windows | Native build: not supported yet (see below). Use WSL2, which behaves like Linux. |
+| Windows | Native build compiles but has never been run (see below). Use WSL2, which behaves like Linux. |
 
 ## Prebuilt binaries (from v0.2)
 
@@ -144,7 +144,7 @@ Terminal.app works but has weak truecolor support; prefer iTerm2, kitty, WezTerm
 
 ## Windows
 
-**Native Windows is not supported yet.** Use WSL2.
+**Native Windows is experimental.** Use WSL2 for now.
 
 ### Recommended: WSL2
 
@@ -156,27 +156,23 @@ Terminal.app works but has weak truecolor support; prefer iTerm2, kitty, WezTerm
    no desktop notification support under WSL yet.
 5. Keep your projects on the WSL filesystem (`~/code`), not under `/mnt/c`, for speed.
 
-### Native Windows: experimental / planned
+### Native Windows: compiles, never run
 
-`portable-pty` supports ConPTY, and ratatui/crossterm work in Windows Terminal, so a port is realistic,
-but the code has known blockers. This was checked by reading the code, not by compiling for Windows.
+`kg` **compiles for Windows**: CI type-checks it on `windows-latest` with warnings as errors
+(`cargo check --all-targets`). Nobody has run it on Windows yet, so treat it as experimental. Use
+WSL2 for anything you depend on.
 
-- `src/notify.rs:286-297`: `std::os::unix::process::CommandExt` and `.process_group(0)` do not exist
-  on Windows. This is a **compile error**, because the `use` is not behind `#[cfg(unix)]`.
-- `src/notify.rs:49-66, 287`: the helper is a POSIX `sh` script (`notify-send`, `timeout`, `hyprctl`).
-  There is no `sh` on a stock Windows.
-- `src/hooks.rs:423-431`: the hook command is written with POSIX single-quote quoting
-  (`'/path/kg' hook`). Claude Code on Windows runs hooks through a different shell, so paths with
-  spaces would break.
-- `src/main.rs:89`: `current_exe()?.canonicalize()` returns a `\\?\C:\...` verbatim path on Windows,
-  which is an awkward thing to put into `settings.json`.
-- `src/discovery.rs:64` uses `~/.claude` via `dirs::home_dir()` (`%USERPROFILE%\.claude` on
-  Windows, which matches Claude Code); `src/discovery.rs:217-222` (`short_path`) only understands
-  `/` separators.
-- `src/hooks.rs:84`: the state fallback is `~\.local\state\kg`, which works but is unidiomatic.
-- Untested: reading transcripts while Claude Code has them open (Windows file locking and sharing).
+Known gaps, none verified on a real Windows machine:
 
-Not blockers: `src/hooks.rs:353-360` already has a `#[cfg(not(unix))]` fallback.
+- **No desktop notifications.** They are a no-op on Windows (the helper is a POSIX `sh` script).
+- **No hot update.** The in-place "Update kg" hand-over of running sessions is Unix-only.
+- **Hook command quoting.** `kg hooks install` writes the command with POSIX single quotes
+  (`'/path/kg' hook`). Claude Code on Windows runs hooks through a different shell, so a path with
+  spaces may not work. The `canonicalize()` call also yields a `\\?\C:\...` verbatim path.
+- **Path display.** `short_path` only understands `/` separators, so paths look unshortened.
+- **State directory.** The fallback is `~\.local\state\kg`, which works but is unidiomatic.
+- **Untested:** reading transcripts while Claude Code has them open (Windows file sharing) and the
+  embedded ConPTY terminal.
 
 ## Common setup (all platforms)
 

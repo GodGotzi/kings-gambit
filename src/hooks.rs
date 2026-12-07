@@ -307,7 +307,9 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     open_private(OpenOptions::new().create(true).append(true), path)?.write_all(&buf)
 }
 
+#[cfg(unix)]
 const APPEND_LOCK_WAIT: Duration = Duration::from_secs(1);
+#[cfg(unix)]
 const ROTATE_LOCK_WAIT: Duration = Duration::from_millis(500);
 
 /// If the log exceeds `max` bytes, keep only the last ~`keep` bytes of whole
