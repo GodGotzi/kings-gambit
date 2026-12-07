@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Files panel under the session list: the selected session's project tree with git status and
+  `+N −M` line counts per file and folder (`t` focuses it, **Files** button toggles it, `c` shows
+  only changed files, `n` jumps to the next change).
+- Diff tab next to Terminal and Log: the file's diff against `HEAD`, refreshed every 2 s, unified or
+  side by side (`s`), hunk navigation with `n` / `p`, `Esc` closes it.
+
+### Added
+
 - File tree panel (bottom left): the full project tree of the selected session's directory, changed files marked with status and `+N −M` line counts, folders show sums. `t` focuses it (`c` = changed files only, `n` = next change); click or Enter on a file opens its diff.
 - Diff tab in the main area: unified or side-by-side (`s`) git diff vs HEAD with line numbers, word-level highlights and hunk navigation (`n`/`p`); read-only, refreshes live.
 
