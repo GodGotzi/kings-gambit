@@ -140,6 +140,7 @@ kg tail <id> [-f] [-n N] [--full] [--json]
 kg wait <id>... [--timeout SECS]  # block until agents finish (exit 0 ok, 3 some failed, 2 timeout)
 kg result <id> [--json]           # an agent's final answer
 kg hooks install|uninstall|status # Claude Code hooks: exact states, notifications, forks
+kg statusline [--then CMD]        # status line command: records plan limits for kg
 ```
 
 Ids can be any unique prefix; `self` means the session the command runs in (Claude Code sets
@@ -152,6 +153,29 @@ sessions start, and anything after `--` is passed through to `claude`.
 eye on its own background subagents or sibling sessions. See
 [docs/claude-integration.md](docs/claude-integration.md) and
 [examples/CLAUDE.md.snippet](examples/CLAUDE.md.snippet).
+
+## Usage (plan limits)
+
+`kg hooks install` also registers `kg statusline` as Claude Code's `statusLine` command. Claude
+Code pipes session JSON to that command; for claude.ai **Pro/Max/Ultra** subscribers it contains
+`rate_limits.five_hour` and `rate_limits.seven_day` (percent used and reset time, the numbers
+`/usage` shows). kg stores them in `~/.local/state/kg/usage.json` (mode 0600) and shows e.g.
+`5h 23% ↻2h10m · 7d 41% ↻3d`. The status bar of Claude itself shows the same line.
+
+Press **Ctrl+U** (or `u`; **F10** while typing into a session; or click the `5h … · 7d …` chip in
+the header) to open the usage popup: plan limits with bars and reset times, plus token totals
+for the last 5 hours, today and 7 days by model and session, computed locally from the
+transcripts.
+
+- Needs a subscription plan and at least one API response in a session since the data
+  first appears then; windows that have reset are dropped. The numbers update whenever any
+  Claude session refreshes its status line.
+- kg **never reads credentials** (`~/.claude/.credentials.json` or tokens) and makes no network
+  requests; the status line payload is the only source.
+- An existing `statusLine` that is not kg's is never overwritten. Keep it and add kg by chaining:
+  set the command to `kg statusline --then '<your command>'` (your output is shown first, then
+  ` │ ` and the usage; your command receives the same JSON on stdin).
+- `kg hooks uninstall` removes only kg's status line; `kg hooks status` shows its state.
 
 ## How it works
 
@@ -171,7 +195,6 @@ eye on its own background subagents or sibling sessions. See
 
 - Send a prompt to an agent straight from the board
 - A git worktree per session
-- Cost / usage panel
 - Persistent sessions via a background daemon
 - An orchestrator agent that dispatches tasks to subagents
 

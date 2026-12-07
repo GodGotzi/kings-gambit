@@ -7,10 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-Work in progress for v0.2 ("stable on Linux and macOS"), see
-[docs/RELEASE-PLAN.md](docs/RELEASE-PLAN.md).
+## [0.2.0] - 2026-12-07
+
+Stable on Linux and macOS; native Windows now compiles (checked in CI, not yet run on a real
+Windows machine). See [docs/RELEASE-PLAN.md](docs/RELEASE-PLAN.md) for what comes next.
 
 ### Added
+
+- Usage view: `Ctrl+U` (or `u`, or `F10` while typing into a session, or a click on the header
+  chip) opens a popup with your plan limits (5-hour and 7-day percent used and time to reset, the
+  numbers `/usage` shows) and token totals for the last 5 hours, today and 7 days, by model and by
+  session, computed from the transcripts. The header shows e.g. `5h 24% · 7d 74%`, coloured by
+  level. The limits come from Claude Code's `statusLine` payload via the new `kg statusline`
+  command, installed by `kg hooks install` (an existing status line is never overwritten; chain
+  it with `kg statusline --then`). Plan limits need a Pro/Max/Ultra plan. kg never reads your
+  credentials and makes no network requests.
 
 - Hot upgrade: restart into a newly installed `kg` binary without stopping the Claude sessions
   running inside it.
@@ -24,7 +35,7 @@ Work in progress for v0.2 ("stable on Linux and macOS"), see
 - Crash log at `~/.local/state/kg/crash.log` when the TUI panics.
 - Subagent live activity next to working subagents, and a minimum-size screen for tiny terminals.
 - CI on GitHub Actions: rustfmt, clippy and tests on Linux and macOS, an MSRV check, and a
-  non-blocking Windows `cargo check`.
+  Windows `cargo check`.
 - Tag-triggered release workflow: prebuilt `kg` binaries for Linux (x86_64, aarch64) and macOS
   (x86_64, aarch64) with a `SHA256SUMS` file, attached to a GitHub Release.
 - Packaging templates: AUR `kings-gambit-git` PKGBUILD and a Homebrew formula for a tap.
@@ -40,6 +51,9 @@ Work in progress for v0.2 ("stable on Linux and macOS"), see
 
 - `CLAUDE_CONFIG_DIR` is honoured by session discovery, not only by `kg hooks`.
 - Closing a fork removes it from the fork registry; old finished forks are pruned after 7 days.
+
+- Windows: the Unix-only parts of the notification and hook code are gated, so `cargo check`
+  passes with `-D warnings` on `x86_64-pc-windows-msvc`.
 
 ### Changed
 

@@ -45,7 +45,7 @@ notifications; native Windows does not compile (see [install.md](install.md)).
 
 - [ ] Send a prompt to an agent from the board.
 - [ ] Git worktree per session.
-- [ ] Cost / usage panel.
+- [x] Cost / usage panel (v0.2: plan limits + local token totals; no cost in USD).
 - [ ] Persistent sessions through a background daemon (today sessions die with `kg`).
 - [ ] Orchestrator agent dispatching to subagents.
 - [ ] Session search / filter, rename, and pinned sessions.

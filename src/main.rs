@@ -7,7 +7,9 @@ mod forks;
 mod hooks;
 mod notify;
 mod pane;
+mod statusline;
 mod transcript;
+mod usage;
 
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -94,6 +96,12 @@ enum Cmd {
         #[command(subcommand)]
         action: HooksCmd,
     },
+    /// Claude Code status line command: records your plan limits (5h / 7d) for kg and prints them.
+    Statusline {
+        /// Another status line command to run first (same stdin); its output is shown before kg's.
+        #[arg(long, value_name = "COMMAND")]
+        then: Option<String>,
+    },
     /// Internal: called by Claude Code hooks. Reads the event JSON on stdin.
     #[command(hide = true)]
     Hook,
@@ -150,6 +158,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Some(Cmd::Result { id, json }) => cli::result(&id, json),
+        Some(Cmd::Statusline { then }) => statusline::run_statusline(then.as_deref()),
         Some(Cmd::Hook) => {
             let _ = hooks::run_hook();
             Ok(())
@@ -165,12 +174,24 @@ fn main() -> anyhow::Result<()> {
                     } else {
                         println!("kg hooks already installed in {}", settings.display());
                     }
+                    match statusline::install_statusline(&settings, &bin)? {
+                        statusline::StatusInstall::Installed
+                        | statusline::StatusInstall::AlreadyInstalled => {
+                            println!("status line: installed");
+                        }
+                        statusline::StatusInstall::KeptExisting(cmd) => println!(
+                            "status line: kept your existing one ({cmd}); to show kg usage chain it: kg statusline --then '{cmd}'"
+                        ),
+                    }
                 }
                 HooksCmd::Uninstall => {
                     if hooks::uninstall(&settings)? {
                         println!("kg hooks removed from {}", settings.display());
                     } else {
                         println!("no kg hooks found in {}", settings.display());
+                    }
+                    if statusline::uninstall_statusline(&settings)? {
+                        println!("kg status line removed");
                     }
                 }
                 HooksCmd::Status => {
@@ -181,6 +202,15 @@ fn main() -> anyhow::Result<()> {
                         settings.display()
                     );
                     println!("events: {}", hooks::events_path().display());
+                    println!(
+                        "status line: {}  ({})",
+                        if statusline::is_installed(&settings) {
+                            "installed"
+                        } else {
+                            "not installed"
+                        },
+                        statusline::usage_path().display()
+                    );
                 }
             }
             Ok(())

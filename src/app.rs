@@ -6,7 +6,9 @@ use crate::forks::{self, Fork};
 use crate::hooks::{self, EventLog, HookState};
 use crate::notify;
 use crate::pane::{Launch, Pane};
+use crate::statusline::{self, Plan};
 use crate::transcript::{Item, Transcript};
+use crate::usage::{self, Collector};
 use anyhow::Result;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -62,6 +64,7 @@ enum Action {
     Quit,
     Upgrade,
     NextNeedsInput,
+    Usage,
     Leave,
     Fork,
     SendBack,
@@ -139,6 +142,13 @@ struct App {
     /// List filter ("/"); `searching` while the user is typing it.
     search: String,
     searching: bool,
+    /// Plan limits written by `kg statusline` (what /usage shows), refreshed every 2 s.
+    plan: Option<Plan>,
+    status_line_on: bool,
+    plan_checked: Instant,
+    /// Token totals computed from the transcripts, on a background thread.
+    local_usage: Collector,
+    show_usage: bool,
 }
 
 /// A hook state older than this, with no other sign of life, is not trusted.
@@ -259,6 +269,11 @@ impl App {
             upgrade_requested: false,
             search: String::new(),
             searching: false,
+            plan: statusline::load(),
+            status_line_on: statusline::is_installed(&hooks::claude_settings_path()),
+            plan_checked: Instant::now(),
+            local_usage: Collector::new(),
+            show_usage: false,
         };
         app.poll_events();
         app.rescan();
@@ -279,6 +294,14 @@ impl App {
                 }
             }
             self.mark_active();
+            if self.plan_checked.elapsed() > Duration::from_secs(2) {
+                self.plan_checked = Instant::now();
+                self.plan = statusline::load();
+                self.status_line_on = statusline::is_installed(&hooks::claude_settings_path());
+            }
+            if self.show_usage {
+                self.local_usage.refresh();
+            }
             if self.last_exe_check.elapsed() > Duration::from_secs(3) {
                 self.last_exe_check = Instant::now();
                 let now = exe_mtime();
@@ -753,6 +776,12 @@ impl App {
             Action::Help => self.help = !self.help,
             Action::Upgrade => self.upgrade_requested = true,
             Action::NextNeedsInput => self.next_needs_input(),
+            Action::Usage => {
+                self.show_usage = !self.show_usage;
+                if self.show_usage {
+                    self.local_usage.refresh();
+                }
+            }
             Action::Quit => {
                 let live = self.panes.iter().filter(|p| p.exited.is_none()).count();
                 if live == 0
@@ -988,6 +1017,10 @@ impl App {
 
     fn handle(&mut self, ev: Event) {
         match ev {
+            Event::Key(k) if k.kind != KeyEventKind::Release && self.show_usage => {
+                let _ = k;
+                self.show_usage = false;
+            }
             Event::Key(k) if k.kind != KeyEventKind::Release && self.fork_input.is_some() => {
                 self.key_fork_input(k)
             }
@@ -1021,6 +1054,7 @@ impl App {
         match k.code {
             KeyCode::Char('q') if ctrl => self.act(Action::Leave),
             KeyCode::F(12) => self.act(Action::Leave),
+            KeyCode::F(10) => self.act(Action::Usage),
             KeyCode::PageUp if shift => {
                 self.scroll_main(-(self.hits.main_inner.height as isize / 2))
             }
@@ -1090,6 +1124,7 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let page = self.hits.main_inner.height.max(2) as isize - 1;
         match k.code {
+            KeyCode::Char('u') if ctrl => self.act(Action::Usage),
             KeyCode::Char('q') => self.act(Action::Quit),
             KeyCode::Char('/') => {
                 self.searching = true;
@@ -1100,6 +1135,7 @@ impl App {
                 self.rebuild_rows();
             }
             KeyCode::Char('!') => self.act(Action::NextNeedsInput),
+            KeyCode::Char('u') => self.act(Action::Usage),
             KeyCode::Char('U') if self.update_ready => self.act(Action::Upgrade),
             KeyCode::Char('c') if ctrl => self.act(Action::Quit),
             KeyCode::Char('?') => self.act(Action::Help),
@@ -1168,6 +1204,10 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
+                if self.show_usage {
+                    self.show_usage = false;
+                    return;
+                }
                 if self.help {
                     self.help = false;
                     return;
@@ -1285,6 +1325,9 @@ impl App {
         }
         if self.fork_input.is_some() {
             self.draw_fork_input(f, body);
+        }
+        if self.show_usage {
+            self.draw_usage(f, body);
         }
     }
 
@@ -1405,6 +1448,13 @@ impl App {
         );
         let room = area.width.saturating_sub(used + 2) as usize;
         let mut right = vec![hooks, dir];
+        let chip = self.usage_chip();
+        if let Some((text, color)) = &chip {
+            right.insert(
+                0,
+                Span::styled(format!("{text}  "), Style::default().fg(*color).bold()),
+            );
+        }
         if self.update_ready {
             let label = " ⬆ Update kg (U) ";
             let w = label.width() as u16;
@@ -1421,7 +1471,173 @@ impl App {
         while !right.is_empty() && right.iter().map(|s| s.width()).sum::<usize>() > room {
             right.pop();
         }
+        let has_chip = chip.is_some() && right.len() > 2;
+        let total: usize = right.iter().map(|s| s.width()).sum();
+        if has_chip && !self.update_ready {
+            let w = right[0].width() as u16;
+            let x = area.right().saturating_sub(total as u16);
+            self.hits
+                .buttons
+                .push((Rect::new(x, area.y, w, 1), Action::Usage));
+        }
         f.render_widget(Line::from(right).right_aligned(), area);
+    }
+
+    /// Compact plan-limit summary for the header, colored by how full the 5h window is.
+    fn usage_chip(&self) -> Option<(String, Color)> {
+        let plan = self.plan.as_ref()?;
+        let now = SystemTime::now();
+        let five = plan.five_hour.as_ref();
+        let seven = plan.seven_day.as_ref();
+        let worst = five
+            .map(|l| l.used_percentage)
+            .into_iter()
+            .chain(seven.map(|l| l.used_percentage))
+            .fold(0.0, f64::max);
+        let mut text = String::new();
+        if let Some(l) = five {
+            text.push_str(&format!("5h {:.0}%", l.used_percentage));
+        }
+        if let Some(l) = seven {
+            if !text.is_empty() {
+                text.push_str(" · ");
+            }
+            text.push_str(&format!("7d {:.0}%", l.used_percentage));
+        }
+        let _ = now;
+        if text.is_empty() {
+            return None;
+        }
+        let color = if worst >= 90.0 {
+            Color::Red
+        } else if worst >= 70.0 {
+            Color::Yellow
+        } else {
+            Color::Green
+        };
+        Some((text, color))
+    }
+
+    fn draw_usage(&mut self, f: &mut Frame, area: Rect) {
+        let now = SystemTime::now();
+        let mut lines: Vec<Line> = Vec::new();
+        let head = |t: &str| Line::from(format!(" {t}")).fg(ACCENT).bold();
+        lines.push(head("Plan limits"));
+        match &self.plan {
+            Some(plan) if plan.five_hour.is_some() || plan.seven_day.is_some() => {
+                for (name, l) in [("5-hour", &plan.five_hour), ("7-day", &plan.seven_day)] {
+                    let Some(l) = l else { continue };
+                    let pct = l.used_percentage.clamp(0.0, 100.0);
+                    let filled = (pct / 100.0 * 24.0).round() as usize;
+                    let color = if pct >= 90.0 {
+                        Color::Red
+                    } else if pct >= 70.0 {
+                        Color::Yellow
+                    } else {
+                        Color::Green
+                    };
+                    let reset = l
+                        .resets_at
+                        .duration_since(now)
+                        .map(|d| format!("resets in {}", short_dur(d)))
+                        .unwrap_or_else(|_| "reset".into());
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  {name:<7}"), Style::default().fg(GOLD)),
+                        Span::styled("█".repeat(filled), Style::default().fg(color)),
+                        Span::styled("░".repeat(24 - filled), Style::default().fg(DIM)),
+                        Span::raw(format!(" {pct:>3.0}%  {reset}")),
+                    ]));
+                }
+                lines.push(Line::from(format!("  updated {} ago", ago(plan.updated))).fg(DIM));
+            }
+            _ => {
+                lines.push(Line::from("  no data yet").fg(DIM));
+                if !self.status_line_on {
+                    lines.push(
+                        Line::from("  run `kg hooks install` (adds a status line), restart claude")
+                            .fg(DIM),
+                    );
+                }
+                lines.push(
+                    Line::from("  limits appear after Claude's first reply (Pro/Max/Ultra only)")
+                        .fg(DIM),
+                );
+            }
+        }
+        let u = self.local_usage.usage().clone();
+        lines.push(Line::from(""));
+        let computed = if u.computed == SystemTime::UNIX_EPOCH {
+            "computing…".to_string()
+        } else {
+            format!("{} ago", ago(u.computed))
+        };
+        lines.push(head(&format!(
+            "Tokens on this machine (from transcripts, {computed})"
+        )));
+        for (name, t) in [
+            ("last 5h", &u.last_5h),
+            ("today", &u.today),
+            ("last 7d", &u.last_7d),
+        ] {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {name:<8}"), Style::default().fg(GOLD)),
+                Span::raw(format!(
+                    "{:>8} total · {} in · {} out · {} cached · {} msgs",
+                    usage::fmt_tokens(t.total()),
+                    usage::fmt_tokens(t.input),
+                    usage::fmt_tokens(t.output),
+                    usage::fmt_tokens(t.cache_read + t.cache_write),
+                    t.messages
+                )),
+            ]));
+        }
+        if !u.by_model_7d.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(head("By model (7d)"));
+            for (m, t) in u.by_model_7d.iter().take(4) {
+                lines.push(Line::from(format!(
+                    "  {m:<28} {:>8}",
+                    usage::fmt_tokens(t.total())
+                )));
+            }
+        }
+        if !u.top_sessions_today.is_empty() {
+            lines.push(Line::from(""));
+            lines.push(head("Top sessions today"));
+            for (id, n) in u.top_sessions_today.iter().take(5) {
+                let title = self
+                    .sessions
+                    .iter()
+                    .find(|s| &s.id == id)
+                    .map(|s| s.title.as_str())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(id);
+                lines.push(Line::from(format!(
+                    "  {:<40} {:>8}",
+                    clip(title, 40),
+                    usage::fmt_tokens(*n)
+                )));
+            }
+        }
+        let w = 84.min(area.width);
+        let h = (lines.len() as u16 + 2).min(area.height);
+        let r = Rect::new(
+            area.x + (area.width - w) / 2,
+            area.y + (area.height - h) / 2,
+            w,
+            h,
+        );
+        f.render_widget(Clear, r);
+        f.render_widget(
+            Paragraph::new(lines).block(
+                Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(ACCENT))
+                    .title(" Usage ".bold())
+                    .title_bottom(Line::from(" any key or click closes ").fg(DIM)),
+            ),
+            r,
+        );
     }
 
     fn draw_list(&mut self, f: &mut Frame, area: Rect) {
@@ -2019,6 +2235,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("  e", "full / short tool output"),
         ("  /", "search sessions and subagents (Esc clears)"),
         ("  !", "jump to the next session that needs input"),
+        (
+            "  Ctrl+U · u · F10",
+            "usage: plan limits and token totals (F10 while typing)",
+        ),
         ("  Ctrl+Q", "while typing: back to the list"),
         ("  q  q", "quit"),
         ("", ""),
@@ -2066,6 +2286,31 @@ fn draw_help(f: &mut Frame, area: Rect) {
 /// Pad a line to the full width so the selection background spans the row.
 /// Shorten the span at `flex` (with "…") so the whole row fits in `width`,
 /// keeping the spans after it (state, age) visible.
+fn short_dur(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m", s / 60),
+        3600..=86399 => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+        _ => format!("{}d{}h", s / 86400, s % 86400 / 3600),
+    }
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.width() <= max {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for c in s.chars() {
+        if out.width() + c.width().unwrap_or(0) + 1 > max {
+            break;
+        }
+        out.push(c);
+    }
+    out.push('…');
+    out
+}
+
 fn fit(mut spans: Vec<Span<'static>>, width: usize, flex: usize) -> Vec<Span<'static>> {
     let total: usize = spans.iter().map(|s| s.width()).sum();
     if total <= width || flex >= spans.len() {

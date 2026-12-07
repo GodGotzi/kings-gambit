@@ -645,7 +645,7 @@ fn hook_command(kg_bin: &Path) -> String {
     format!("{} hook", shell_quote(&kg_bin.to_string_lossy()))
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     let safe = !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || "_-./+:,@%=".contains(c));
@@ -685,7 +685,7 @@ fn is_kg_hook(h: &Value, bin_name: &str) -> bool {
             .is_some_and(|c| is_kg_command(c, bin_name))
 }
 
-fn load_settings(path: &Path) -> Result<Option<Value>> {
+pub(crate) fn load_settings(path: &Path) -> Result<Option<Value>> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -704,7 +704,7 @@ fn load_settings(path: &Path) -> Result<Option<Value>> {
 
 /// Resolve a symlinked settings file (dotfile managers) so we replace the
 /// target, not the link.
-fn real_path(path: &Path) -> PathBuf {
+pub(crate) fn real_path(path: &Path) -> PathBuf {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => {
             fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
@@ -713,7 +713,7 @@ fn real_path(path: &Path) -> PathBuf {
     }
 }
 
-fn write_settings(path: &Path, v: &Value) -> Result<()> {
+pub(crate) fn write_settings(path: &Path, v: &Value) -> Result<()> {
     let path = real_path(path);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -741,7 +741,7 @@ fn write_settings(path: &Path, v: &Value) -> Result<()> {
     res.with_context(|| format!("writing {}", path.display()))
 }
 
-fn backup_path(path: &Path) -> PathBuf {
+pub(crate) fn backup_path(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(".kg-backup");
     PathBuf::from(s)
