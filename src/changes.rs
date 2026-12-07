@@ -168,13 +168,15 @@ impl Drop for Collector {
 
 fn worker_loop(inner: &Inner) {
     let mut first = true;
+    // Big trees take long to scan; wait at least 8x as long as the last scan between refreshes.
+    let mut wait = REFRESH_INTERVAL;
     loop {
         let root = {
             let Ok(mut st) = inner.state.lock() else {
                 return;
             };
             if !st.dirty && !st.stop && !first {
-                match inner.cv.wait_timeout(st, REFRESH_INTERVAL) {
+                match inner.cv.wait_timeout(st, wait) {
                     Ok((g, _)) => st = g,
                     Err(_) => return,
                 }
@@ -187,7 +189,11 @@ fn worker_loop(inner: &Inner) {
             st.root.clone()
         };
         let Some(root) = root else { continue };
+        let started = std::time::Instant::now();
         let snap = Arc::new(collect(&root));
+        wait = REFRESH_INTERVAL
+            .max(started.elapsed() * 8)
+            .min(Duration::from_secs(30));
         let Ok(mut st) = inner.state.lock() else {
             return;
         };
@@ -232,6 +238,8 @@ fn diff_base(root: &Path) -> Option<String> {
 
 /// Most git repositories whose status is read below a folder that is not a repo itself.
 const MAX_REPOS: usize = 40;
+/// Deepest level of a plain (non-repo) tree.
+const MAX_TREE_DEPTH: usize = 12;
 
 /// Files of the repository containing `root` (paths relative to `root`) with status and line
 /// counts, or `None` when `root` is not inside a git repository.
@@ -291,20 +299,45 @@ fn repo_files(root: &Path) -> Option<BTreeMap<String, FileInfo>> {
     Some(files)
 }
 
-/// Plain directory tree below `root` for folders that are not inside a git repository: every
-/// file that `.gitignore` files (and the global git ignore) do not exclude, plus the repositories
-/// found on the way (relative '/'-separated paths), whose status and line counts get overlaid.
-fn walk_tree(root: &Path) -> (BTreeMap<String, FileInfo>, Vec<String>) {
-    let mut files = BTreeMap::new();
-    let mut repos = Vec::new();
+/// Hidden folders that are still worth showing in a plain tree.
+const SHOWN_HIDDEN_DIRS: &[&str] = &[".github", ".gitlab", ".vscode", ".devcontainer", ".claude"];
+
+/// One walk of the tree down to `depth` levels (files, repositories, folders at exactly `depth`).
+/// Stops early once more than `MAX_ENTRIES` files were seen (`over` is then set).
+struct Walked {
+    files: BTreeMap<String, FileInfo>,
+    repos: Vec<String>,
+    edge_dirs: Vec<String>,
+    over: bool,
+}
+
+fn walk_to(root: &Path, depth: usize) -> Walked {
+    let mut w = Walked {
+        files: BTreeMap::new(),
+        repos: Vec::new(),
+        edge_dirs: Vec::new(),
+        over: false,
+    };
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
         .follow_links(false)
-        .filter_entry(|e| e.file_name() != ".git" && e.file_name() != "node_modules")
+        .max_depth(Some(depth))
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            if name == ".git" || name == "node_modules" {
+                return false;
+            }
+            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+            !(is_dir
+                && e.depth() > 0
+                && name.starts_with('.')
+                && !SHOWN_HIDDEN_DIRS.contains(&name.as_ref()))
+        })
         .build();
     for ent in walker.flatten() {
-        if files.len() >= MAX_ENTRIES {
+        if w.files.len() > MAX_ENTRIES {
+            w.over = true;
             break;
         }
         let Ok(rel) = ent.path().strip_prefix(root) else {
@@ -316,17 +349,60 @@ fn walk_tree(root: &Path) -> (BTreeMap<String, FileInfo>, Vec<String>) {
         let rel = rel.to_string_lossy().replace('\\', "/");
         match ent.file_type() {
             Some(t) if t.is_dir() => {
-                if repos.len() < MAX_REPOS && ent.path().join(".git").exists() {
-                    repos.push(rel);
+                if w.repos.len() < MAX_REPOS && ent.path().join(".git").exists() {
+                    w.repos.push(rel.clone());
+                }
+                if ent.depth() == depth {
+                    w.edge_dirs.push(rel);
                 }
             }
             Some(t) if t.is_file() => {
-                files.insert(rel, FileInfo::default());
+                w.files.insert(rel, FileInfo::default());
             }
             _ => {}
         }
     }
-    (files, repos)
+    w
+}
+
+/// Plain directory tree below `root` for folders that are not inside a git repository: every
+/// file that `.gitignore` files (and the global git ignore) do not exclude, plus the repositories
+/// found on the way (relative '/'-separated paths), whose status and line counts get overlaid.
+///
+/// Levels are scanned one by one until the tree would exceed `MAX_ENTRIES` files, so shallow
+/// folders always show (e.g. in a home directory); folders cut off at the last level get a `…`
+/// entry. Hidden folders such as `.cache` are skipped.
+fn walk_tree(root: &Path) -> (BTreeMap<String, FileInfo>, Vec<String>) {
+    let mut best: Option<Walked> = None;
+    let mut cut = false;
+    for depth in 1..=MAX_TREE_DEPTH {
+        let w = walk_to(root, depth);
+        if w.over {
+            cut = true;
+            if best.is_none() {
+                best = Some(w);
+            }
+            break;
+        }
+        let grew = best.as_ref().is_none_or(|b| w.files.len() > b.files.len());
+        let done = !grew && best.is_some();
+        best = Some(w);
+        if done {
+            break;
+        }
+        if depth == MAX_TREE_DEPTH {
+            cut = true;
+        }
+    }
+    let Some(mut w) = best else {
+        return (BTreeMap::new(), Vec::new());
+    };
+    if cut {
+        for d in &w.edge_dirs {
+            w.files.entry(format!("{d}/…")).or_default();
+        }
+    }
+    (w.files, w.repos)
 }
 
 /// The repository that holds `path` and the path relative to it. Inside a repo that is `root`
@@ -1146,8 +1222,12 @@ mod tests {
         write(d, "run.log", "noise");
         write(d, "build/out.o", "x");
         write(d, "src/deep/mod.rs", "m\n");
+        write(d, ".cache/junk.bin", "j");
+        write(d, ".github/ci.yml", "on: push\n");
         let s = collect(d);
         assert!(!s.is_repo);
+        assert!(s.entries.iter().all(|e| !e.path.starts_with(".cache")));
+        find(&s, ".github/ci.yml");
         for p in [
             "src",
             "src/lib.rs",
